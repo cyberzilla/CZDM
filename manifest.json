@@ -3,7 +3,7 @@
   "name": "CzDM - Cyberzilla Download Manager",
   "short_name": "CzDM",
   "version": "1.1.0",
-  "description": "Simple Download Manager with multi-thread acceleration, Smart Media Grabber, Resume capability, Retry backoff, Download History, Queue Priority, and Bandwidth Throttle.",
+  "description": "Download Manager with multi-thread acceleration, Media Grabber, Resume, Retry backoff, History, and Throttle.",
   "author": "Cyberzilla",
   "permissions": [
     "downloads",
