@@ -1,7 +1,10 @@
 (function () {
     const links = Array.from(document.querySelectorAll('a[href]'));
     const images = Array.from(document.querySelectorAll('img[src]'));
-    const mediaElements = Array.from(document.querySelectorAll('video[src], audio[src], source[src]'));
+    // FIX(BUG-08): Also detect lazy-loaded media with data-src attribute
+    const mediaElements = Array.from(document.querySelectorAll(
+        'video[src], audio[src], source[src], video[data-src], audio[data-src], source[data-src]'
+    ));
 
     const results = [];
     const seen = new Set();
@@ -16,6 +19,8 @@
 
             const path = new URL(absUrl).pathname;
             if (type === 'link' && !validExtensions.test(path)) return;
+            // FIX(P3-BUG-08): Filter images by extension to exclude tracking pixels and tiny icons
+            if (type === 'image' && !(/\.(jpe?g|png|gif|webp|svg|bmp|tiff?|avif)(\?|$)/i.test(path))) return;
 
             seen.add(absUrl);
             results.push({url: absUrl, type: type});
@@ -25,7 +30,7 @@
 
     links.forEach(a => addItem(a.href, 'link'));
     images.forEach(img => addItem(img.src, 'image'));
-    mediaElements.forEach(m => addItem(m.src, 'media'));
+    mediaElements.forEach(m => addItem(m.src || m.dataset.src, 'media'));
 
     return results;
 })();

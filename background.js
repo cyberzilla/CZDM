@@ -28,6 +28,8 @@ let activeControllers = new Map();
 let lastSaveTime      = 0;
 let broadcastInterval = null;
 let broadcastPending  = false;
+let assemblyQueue     = [];
+let isAssembling      = false;
 
 const bwThrottle = {
     bytes:  0,
@@ -81,7 +83,12 @@ async function restoreState() {
 
     let resumedCount = 0;
     if (res.tasks) {
-        tasks = new Map(res.tasks);
+        try {
+            tasks = new Map(res.tasks);
+        } catch (e) {
+            console.error('CzDM: Corrupt task data, resetting:', e.message);
+            tasks = new Map();
+        }
         tasks.forEach(t => {
             if (['running', 'assembling', 'queued'].includes(t.status)) {
                 t.status = 'paused';
@@ -90,6 +97,7 @@ async function restoreState() {
             t.speed        = 0;
             t.prevLoaded   = t.loaded;
             t.isConnecting = false;
+            t.retryAfter   = 0;
             t.threads      = (t.threadStates && t.threadStates.length > 0) ? t.threadStates : [];
             t.retryCount   = t.retryCount || 0;
             if (t.priority === undefined || t.priority === null) t.priority = 50;
@@ -129,6 +137,8 @@ function saveState(force = false) {
     chrome.storage.local.set({ tasks: serialized }, () => {
         if (chrome.runtime.lastError) {
             console.error('CzDM: Failed to save state:', chrome.runtime.lastError.message);
+            // FIX(P2-BUG-05): Notify user about save failure
+            notifyUser('CzDM - Warning', 'Failed to save download state. Progress may be lost on restart.', true);
         }
     });
 }
@@ -214,6 +224,12 @@ function startBroadcastLoop() {
                 if (task.status === 'assembling') needsBroadcast = true;
             }
         });
+        // FIX(BUG-02): Check for retry-ready tasks
+        const now = Date.now();
+        const hasRetryReady = Array.from(tasks.values())
+            .some(t => t.status === 'queued' && t.retryAfter && t.retryAfter <= now);
+        if (hasRetryReady) processQueue();
+
         if (needsBroadcast) broadcast();
     }, 1000);
 }
@@ -249,6 +265,8 @@ async function runGarbageCollector() {
 }
 
 async function cleanOrphanedOPFS() {
+    // FIX(P3-BUG-01): Skip cleanup if assembly is in progress to prevent deleting active OPFS files
+    if (isAssembling || assemblyQueue.length > 0) return;
     try {
         if (!(await chrome.offscreen.hasDocument())) {
             await chrome.offscreen.createDocument({
@@ -273,11 +291,16 @@ function updateBadge() {
         chrome.action.setBadgeText({ text: count > 0 ? count.toString() : '' });
         if (count > 0) chrome.action.setBadgeBackgroundColor({ color: '#3b82f6' });
     } catch (e) {}
+    // FIX(P2-BUG-02): Only keep alarm alive when there are active/queued tasks
+    const needsKeepalive = Array.from(tasks.values())
+        .some(t => ['running', 'assembling', 'queued'].includes(t.status));
+    if (needsKeepalive) chrome.alarms.create('czdm_keepalive', { periodInMinutes: 0.5 });
+    else chrome.alarms.clear('czdm_keepalive');
 }
 
-function notifyUser(title, message) {
+function notifyUser(title, message, force = false) {
     try {
-        if (!appSettings.notifications) return;
+        if (!force && !appSettings.notifications) return;
         chrome.notifications.create({ type: 'basic', iconUrl: 'img/128x128.png', title, message: message || '' });
     } catch (e) {}
 }
@@ -333,6 +356,12 @@ function sanitizeUrlForHistory(url) {
     }
 }
 
+// FIX(P3-BUG-03): Sanitize filename to remove characters illegal on Windows/macOS
+function sanitizeFilename(name) {
+    if (!name) return 'download';
+    return name.replace(/[<>:"\/\\|?*\x00-\x1f]/g, '_').replace(/_+/g, '_').trim() || 'download';
+}
+
 const HISTORY_MAX = 200;
 
 function addToHistory(task) {
@@ -357,12 +386,14 @@ function addToHistory(task) {
     });
 }
 
-chrome.alarms.create('czdm_keepalive', { periodInMinutes: 0.5 });
+// FIX(P2-BUG-02): Keepalive alarm is now managed dynamically by updateBadge()
 chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name !== 'czdm_keepalive') return;
     const hasActive = Array.from(tasks.values())
         .some(t => t.status === 'running' || t.status === 'assembling');
     if (hasActive) chrome.runtime.getPlatformInfo();
+    // FIX(BUG-02): Also process retry-ready tasks on keepalive wakeup
+    processQueue();
 });
 
 chrome.storage.onChanged.addListener((changes, ns) => {
@@ -389,8 +420,13 @@ chrome.downloads.onCreated.addListener((item) => {
 
     if (!interceptExts.includes(fileExt)) {
         try {
+            // FIX(BUG-07): Use strict regex to prevent false positives
+            // e.g. '.executive' no longer matches '.exe'
             const decoded = decodeURIComponent(item.url).toLowerCase();
-            const matched = interceptExts.find(ext => decoded.includes(`.${ext}`));
+            const matched = interceptExts.find(ext => {
+                const escaped = ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                return new RegExp(`\\.${escaped}(?:[?#]|$)`, 'i').test(decoded);
+            });
             if (matched) fileExt = matched;
         } catch (e) {}
     }
@@ -493,6 +529,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             if (task && (task.status === 'running' || task.status === 'queued')) {
                 task.status       = 'paused';
                 task.isConnecting = false;
+                // FIX(P2-BUG-07): Clear retryAfter when pausing
+                task.retryAfter   = 0;
                 if (activeControllers.has(task.id)) {
                     activeControllers.get(task.id).abort();
                     activeControllers.delete(task.id);
@@ -511,6 +549,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 }
                 task.status       = 'queued';
                 task.retryCount   = 0;
+                task.retryAfter   = 0;
                 task.prevLoaded   = task.loaded;
                 task.isConnecting = false;
                 saveState(true); broadcast(); processQueue();
@@ -549,8 +588,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 function processQueue() {
     if (getRunningCount() >= appSettings.maxConcurrent) return;
+    const now = Date.now();
     const queued = Array.from(tasks.values())
-        .filter(t => t.status === 'queued')
+        // FIX(BUG-02): Skip tasks with pending retry delay
+        .filter(t => t.status === 'queued' && (!t.retryAfter || t.retryAfter <= now))
         .sort((a, b) => (a.priority || 0) - (b.priority || 0));
     for (const task of queued) {
         startDownload(task);
@@ -766,17 +807,25 @@ async function startDownload(task) {
             if (task.retryCount < maxRetries) {
                 task.retryCount++;
                 const delay = Math.pow(2, task.retryCount) * 1000;
-                task.status = 'queued';
+                task.status     = 'queued';
+                // FIX(BUG-02): Use retryAfter timestamp instead of setTimeout.
+                // Service worker may be terminated before setTimeout fires.
+                // broadcastLoop (1s) and keepalive alarm (30s) will trigger processQueue()
+                // which checks retryAfter before starting the task.
+                task.retryAfter = Date.now() + delay;
                 activeControllers.delete(task.id);
                 saveState(true);
                 broadcast();
+                // FIX(BUG-05): Correct retry numbering
                 notifyUser('CzDM - Retrying Download',
-                    `${task.filename} — Attempt ${task.retryCount + 1} of ${maxRetries + 1}`);
-                await new Promise(r => setTimeout(r, delay));
-                if (tasks.has(task.id) && task.status === 'queued') processQueue();
+                    `${task.filename} — Retry ${task.retryCount} of ${maxRetries}`);
                 return;
             }
             task.status = 'error';
+            // FIX(P2-BUG-08): Extract filename from URL if task failed before headers
+            if (task.filename === 'Pending...' || task.filename === 'Google Drive File') {
+                try { task.filename = decodeURIComponent(task.url.split('/').pop().split('?')[0]) || task.filename; } catch (e) {}
+            }
             addToHistory(task);
         }
         activeControllers.delete(task.id);
@@ -816,8 +865,9 @@ async function downloadThread(task, threadInfo, signal) {
             if (task.threads.length > 1) {
                 throw new Error('Server no longer supports multi-threading. Please restart download.');
             }
-            task.loaded -= threadInfo.current;
-            offset = streamPos = threadInfo.current = 0;
+            // FIX(BUG-04): Recompute task.loaded from thread states to prevent underflow
+            offset = streamPos = threadInfo.current = threadInfo.start;
+            task.loaded = task.threads.reduce((sum, t) => sum + Math.max(0, t.current - t.start), 0);
             await cleanupDB(task.id);
         }
 
@@ -972,10 +1022,28 @@ function cancelTask(id) {
     }
 }
 
-async function triggerAssembly(task) {
+// FIX(BUG-03): Serialized assembly queue to prevent offscreen document race condition.
+// Multiple concurrent triggerAssembly() calls would race on chrome.offscreen.hasDocument()
+// and one createDocument() would fail since MV3 allows only one offscreen document.
+function triggerAssembly(task) {
     task.status = 'assembling';
     saveState(true);
     broadcast();
+    assemblyQueue.push(task.id);
+    processAssemblyQueue();
+}
+
+async function processAssemblyQueue() {
+    if (isAssembling || assemblyQueue.length === 0) return;
+    isAssembling = true;
+    const taskId = assemblyQueue[0];
+    const task = tasks.get(taskId);
+    if (!task) {
+        assemblyQueue.shift();
+        isAssembling = false;
+        processAssemblyQueue();
+        return;
+    }
     try {
         if (!(await chrome.offscreen.hasDocument())) {
             await chrome.offscreen.createDocument({
@@ -984,21 +1052,31 @@ async function triggerAssembly(task) {
         }
         chrome.runtime.sendMessage({ action: 'assemble_file', taskId: task.id, filename: task.filename });
     } catch (e) {
+        assemblyQueue.shift();
+        isAssembling = false;
         task.status = 'error';
         addToHistory(task);
         saveState(true); broadcast(); processQueue();
         notifyUser('CzDM - Assembly Failed', task.filename);
+        processAssemblyQueue();
     }
 }
 
 function handleAssemblyReport(msg) {
+    // FIX(BUG-03): Dequeue completed assembly and unlock for next
+    assemblyQueue = assemblyQueue.filter(id => id !== msg.taskId);
+    isAssembling = false;
+
     const task = tasks.get(msg.taskId);
-    if (!task) return;
+    if (!task) {
+        processAssemblyQueue();
+        return;
+    }
 
     if (msg.success && msg.blobUrl) {
         task.localCrc32 = msg.crc32 || '-';
         chrome.downloads.download({
-            url: msg.blobUrl, filename: task.filename,
+            url: msg.blobUrl, filename: sanitizeFilename(task.filename),
             saveAs: appSettings.downloadLocation === 'custom'
         }, (downloadId) => {
             const hasError  = !!chrome.runtime.lastError;
@@ -1025,6 +1103,9 @@ function handleAssemblyReport(msg) {
         saveState(true); broadcast(); processQueue();
         notifyUser('CzDM - Assembly Failed', task.filename);
     }
+
+    // FIX(BUG-03): Process next assembly in queue
+    processAssemblyQueue();
 }
 
 initDB().then(() => {

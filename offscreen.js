@@ -47,11 +47,12 @@ async function processAssembly(taskId, filename) {
 
     // Track the blob URL so we can revoke it later
     let createdBlobUrl = null;
+    let writable = null;
 
     try {
         const opfsRoot  = await navigator.storage.getDirectory();
         const fileHandle = await opfsRoot.getFileHandle(`czdm_${taskId}.bin`, { create: true });
-        const writable   = await fileHandle.createWritable();
+        writable         = await fileHandle.createWritable();
 
         const keys = await new Promise((resolve, reject) => {
             const tx    = db.transaction(['chunks'], 'readonly');
@@ -79,6 +80,7 @@ async function processAssembly(taskId, filename) {
         }
 
         await writable.close();
+        writable = null; // Mark as successfully closed
 
         const file            = await fileHandle.getFile();
         const url             = URL.createObjectURL(file);
@@ -94,6 +96,10 @@ async function processAssembly(taskId, filename) {
         });
 
     } catch (err) {
+        // FIX(P2-BUG-06): Ensure writable is closed on error to prevent OPFS file locks
+        if (writable) {
+            try { await writable.close(); } catch (e) {}
+        }
         // Clean up any blob URL if creation partially succeeded
         if (createdBlobUrl) {
             try { URL.revokeObjectURL(createdBlobUrl); } catch (e) {}

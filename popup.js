@@ -138,7 +138,7 @@ function loadManifestInfo() {
         s('appDesc',          m.description);
         s('appHeaderName',    m.short_name || 'CzDM');
         s('aboutAppName',     m.short_name || 'CzDM');
-        s('aboutAppFullName', m.full_name);
+        s('aboutAppFullName', m.name || '');
         s('appDeveloper',     `© ${new Date().getFullYear()} ${m.author || 'Cyberzilla'}`);
     } catch (e) {}
 }
@@ -577,7 +577,8 @@ function updateToolbarState() {
         if (!task) return;
         const s = (task.status || '').toLowerCase();
         if (s === 'running' || s === 'assembling')  canPause = true;
-        if (['paused', 'queued', 'error'].includes(s)) canStart = true;
+        // FIX(BUG-10): Remove 'queued' — queued tasks are already pending start
+        if (['paused', 'error'].includes(s)) canStart = true;
 
         if (s !== 'completed' && s !== 'error') canMove = true;
     });
@@ -890,7 +891,11 @@ function loadHistory() {
             copyBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
-            copyBtn.onclick = () => { navigator.clipboard.writeText(entry.url); showToast('URL Copied'); };
+            // FIX(BUG-14): Warn user when URL contains redacted sensitive params
+            copyBtn.onclick = () => {
+                navigator.clipboard.writeText(entry.url);
+                showToast(entry.url.includes('[REDACTED]') ? 'URL Copied (contains redacted params)' : 'URL Copied');
+            };
 
             row.appendChild(icon);
             row.appendChild(details);
@@ -1106,6 +1111,8 @@ async function performScan() {
     if (!tab) return;
     checkQueue      = [];
     isCheckingQueue = false;
+    // FIX(P2-BUG-10): Reset filter on re-scan to avoid hiding new results
+    filterInput.value = '';
     document.getElementById('grabberInit').classList.add('hidden');
     document.getElementById('grabberResults').classList.remove('hidden');
     grabList.innerHTML = '';
@@ -1127,7 +1134,8 @@ async function performScan() {
 }
 
 function formatBytes(bytes) {
-    if (!+bytes || bytes <= 0) return '0 B';
+    // FIX(BUG-13): Guard against Infinity input
+    if (!+bytes || bytes <= 0 || !isFinite(bytes)) return '0 B';
     const k = 1024, sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
     const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
     return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;

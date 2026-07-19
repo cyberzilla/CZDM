@@ -31,7 +31,8 @@ function extractCzdmFilename(url, providedName) {
 }
 
 function formatBytes(bytes) {
-    if (!+bytes || bytes <= 0) return 'Unknown Size';
+    // FIX(BUG-13): Guard against Infinity input
+    if (!+bytes || bytes <= 0 || !isFinite(bytes)) return 'Unknown Size';
     const k = 1024;
     const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
     const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
