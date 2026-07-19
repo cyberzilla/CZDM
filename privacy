@@ -1,0 +1,18 @@
+Privacy Policy for CzDM - Cyberzilla Download Manager
+
+Last updated: July 2026
+
+CzDM does not collect, transmit, or share any personal data.
+
+Data stored locally on your device:
+- Download history (filename, file size, date, duration)
+- User preferences (theme, thread count, bandwidth settings)
+- Temporary download chunks during active downloads
+
+All data is stored locally using Chrome's storage API and IndexedDB. 
+No data is sent to any external server or third party.
+
+Users can clear all stored data at any time through the extension's 
+Settings and History tabs.
+
+Contact: cyberzilla@ymail.com
