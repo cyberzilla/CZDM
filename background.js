@@ -36,6 +36,7 @@ let broadcastInterval = null;
 let broadcastPending  = false;
 let assemblyQueue            = [];
 let isAssembling             = false;
+let assemblyDispatched       = false;
 let activeAssemblyTaskId     = null;
 const cancelledAssemblyIds   = new Set();
 let offscreenCreatingPromise = null;
@@ -328,6 +329,7 @@ function startBroadcastLoop() {
         const hasRetryReady = Array.from(tasks.values())
             .some(t => t.status === 'queued' && t.retryAfter && t.retryAfter <= now);
         if (hasRetryReady) processQueue();
+        if (isAssembling && assemblyDispatched) recoverStuckAssemblyIfOffscreenGone();
 
         if (needsBroadcast) broadcast();
     }, 1000);
@@ -626,6 +628,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     const hasActive = Array.from(tasks.values())
         .some(t => t.status === 'running' || t.status === 'assembling');
     if (hasActive) chrome.runtime.getPlatformInfo();
+    if (isAssembling && assemblyDispatched) await recoverStuckAssemblyIfOffscreenGone();
     // FIX(BUG-02): Also process retry-ready tasks on keepalive wakeup
     processQueue();
 });
@@ -1187,7 +1190,7 @@ async function handleResolveYtStreams(msg, sendResponse) {
         if (!ref || !ref.rawUrl) return null;
         const evalResult = evalMap.get(idx);
         if (ref.s) {
-            if (!cipherData.sigCode || !evalResult || !evalResult.sig || evalResult.sig === ref.s) {
+            if (!cipherData.sigCode || !evalResult || evalResult.sigError || !evalResult.sig || evalResult.sig === ref.s) {
                 droppedCiphered = true;
                 return null;
             }
@@ -1199,7 +1202,7 @@ async function handleResolveYtStreams(msg, sendResponse) {
             }
             const origN = u.searchParams.get('n');
             if (origN) {
-                if (cipherData.nCode && evalResult?.n) {
+                if (cipherData.nCode && evalResult && !evalResult.nError && evalResult.n) {
                     u.searchParams.set('n', evalResult.n);
                 } else {
                     unpatchedN = true;
@@ -1851,9 +1854,44 @@ function triggerAssembly(task) {
     processAssemblyQueue();
 }
 
+async function recoverStuckAssemblyIfOffscreenGone() {
+    if (!isAssembling || !assemblyDispatched || !activeAssemblyTaskId) return;
+    try {
+        if (await chrome.offscreen.hasDocument()) return;
+    } catch (e) {
+        return;
+    }
+    if (!isAssembling || !assemblyDispatched || !activeAssemblyTaskId) return;
+
+    const failedId = activeAssemblyTaskId;
+    assemblyQueue = assemblyQueue.filter(id => id !== failedId);
+    activeAssemblyTaskId = null;
+    assemblyDispatched = false;
+    isAssembling = false;
+
+    if (cancelledAssemblyIds.has(failedId)) {
+        cancelledAssemblyIds.delete(failedId);
+        cleanupTaskStorage(failedId);
+    } else {
+        const task = tasks.get(failedId);
+        if (task) {
+            task.status = 'error';
+            task.errorMessage = 'Offscreen assembler closed unexpectedly (possible WASM out-of-memory)';
+            addToHistory(task);
+            saveState(true);
+            broadcast();
+            processQueue();
+            cleanupDB(failedId);
+            notifyUser('CzDM - Assembly Failed', `${task.filename}: ${task.errorMessage}`);
+        }
+    }
+    processAssemblyQueue();
+}
+
 async function processAssemblyQueue() {
     if (isAssembling || assemblyQueue.length === 0) return;
     isAssembling = true;
+    assemblyDispatched = false;
     const taskId = assemblyQueue[0];
     const task = tasks.get(taskId);
     if (!task || cancelledAssemblyIds.has(taskId)) {
@@ -1882,18 +1920,23 @@ async function processAssemblyQueue() {
                 filename: task.filename
             });
         }
+        if (activeAssemblyTaskId === task.id && isAssembling) {
+            assemblyDispatched = true;
+        }
     } catch (e) {
         assemblyQueue = assemblyQueue.filter(id => id !== task.id);
         if (activeAssemblyTaskId === task.id) activeAssemblyTaskId = null;
+        assemblyDispatched = false;
         isAssembling = false;
         if (cancelledAssemblyIds.has(task.id)) {
             cancelledAssemblyIds.delete(task.id);
             cleanupTaskStorage(task.id);
         } else if (tasks.has(task.id)) {
             task.status = 'error';
+            task.errorMessage = (e && e.message) ? e.message : 'Assembly failed';
             addToHistory(task);
             saveState(true); broadcast(); processQueue();
-            notifyUser('CzDM - Assembly Failed', task.filename);
+            notifyUser('CzDM - Assembly Failed', `${task.filename}: ${task.errorMessage}`);
         }
         processAssemblyQueue();
     }
@@ -1903,6 +1946,7 @@ function handleAssemblyReport(msg) {
     // FIX(BUG-03): Dequeue completed assembly and unlock for next
     assemblyQueue = assemblyQueue.filter(id => id !== msg.taskId);
     if (activeAssemblyTaskId === msg.taskId) activeAssemblyTaskId = null;
+    assemblyDispatched = false;
     isAssembling = false;
 
     if (cancelledAssemblyIds.has(msg.taskId)) {
@@ -1929,11 +1973,12 @@ function handleAssemblyReport(msg) {
             const hasError = !!chrome.runtime.lastError || !downloadId;
             if (hasError) {
                 task.status  = 'error';
+                task.errorMessage = chrome.runtime.lastError?.message || 'Save failed';
                 task.blobUrl = null;
                 saveState(true); broadcast(); processQueue();
                 addToHistory(task);
                 cleanupOpfsAndBlob(msg.taskId, msg.blobUrl, 'Cleanup failed download storage');
-                notifyUser('CzDM - Save Failed', task.filename);
+                notifyUser('CzDM - Save Failed', `${task.filename}: ${task.errorMessage}`);
             } else {
                 task.downloadId = downloadId;
                 task.status     = 'completed';
@@ -1954,10 +1999,11 @@ function handleAssemblyReport(msg) {
         });
     } else {
         task.status = 'error';
+        task.errorMessage = msg.error || 'Assembly failed';
         addToHistory(task);
         saveState(true); broadcast(); processQueue();
         cleanupOpfsAndBlob(msg.taskId, msg.blobUrl || null, 'Cleanup failed assembly storage');
-        notifyUser('CzDM - Assembly Failed', task.filename);
+        notifyUser('CzDM - Assembly Failed', `${task.filename}: ${task.errorMessage}`);
     }
 
     // FIX(BUG-03): Process next assembly in queue

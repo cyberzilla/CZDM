@@ -24,24 +24,55 @@
         const msg = event.data;
         if (!msg || msg.type !== 'eval_cipher') return;
 
-        try {
-            const sigFn = msg.sigCode ? compileTransform(msg.sigCode) : null;
-            const nFn   = msg.nCode   ? compileTransform(msg.nCode)   : null;
-            const items = Array.isArray(msg.items) ? msg.items : [];
+        let sigFn = null;
+        let nFn   = null;
+        let sigCompileError = null;
+        let nCompileError   = null;
 
-            const results = items.map((item) => ({
-                index: item.index,
-                sig:   (item.s && sigFn) ? String(sigFn(item.s)) : (item.s || null),
-                n:     (item.n && nFn)   ? String(nFn(item.n))   : (item.n || null)
-            }));
-
-            event.source.postMessage({ id: msg.id, ok: true, results }, event.origin);
-        } catch (err) {
-            event.source.postMessage({
-                id:    msg.id,
-                ok:    false,
-                error: err && err.message ? err.message : String(err)
-            }, event.origin);
+        if (msg.sigCode) {
+            try { sigFn = compileTransform(msg.sigCode); }
+            catch (err) { sigCompileError = err && err.message ? err.message : String(err); }
         }
+        if (msg.nCode) {
+            try { nFn = compileTransform(msg.nCode); }
+            catch (err) { nCompileError = err && err.message ? err.message : String(err); }
+        }
+
+        const items = Array.isArray(msg.items) ? msg.items : [];
+        const results = items.map((item) => {
+            let sigVal = item.s || null;
+            let sigError = sigCompileError || null;
+            if (item.s && sigFn) {
+                try { sigVal = String(sigFn(item.s)); }
+                catch (err) { sigVal = null; sigError = err && err.message ? err.message : String(err); }
+            }
+
+            let nVal = item.n || null;
+            let nError = nCompileError || null;
+            if (item.n && nFn) {
+                try { nVal = String(nFn(item.n)); }
+                catch (err) { nVal = null; nError = err && err.message ? err.message : String(err); }
+            }
+
+            return {
+                index: item.index,
+                sig:   sigVal,
+                n:     nVal,
+                sigError,
+                nError
+            };
+        });
+
+        event.source.postMessage({
+            id: msg.id,
+            ok: true,
+            results,
+            sigCompileError,
+            nCompileError
+        }, event.origin);
     });
+
+    if (window.parent && window.parent !== window && typeof window.parent.postMessage === 'function') {
+        try { window.parent.postMessage({ type: 'yt_sandbox_ready' }, '*'); } catch (e) {}
+    }
 })();

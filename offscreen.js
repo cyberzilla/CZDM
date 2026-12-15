@@ -162,8 +162,13 @@ function getFFmpegWorker() {
         const job = pendingWorkerJobs.get(msg.id);
         if (!job) return;
         pendingWorkerJobs.delete(msg.id);
-        if (msg.ok) job.resolve(new Uint8Array(msg.buffer));
-        else job.reject(new Error(msg.error || 'FFmpeg mux failed'));
+        if (msg.ok) {
+            job.resolve(new Uint8Array(msg.buffer));
+        } else {
+            const errMsg = msg.error || 'FFmpeg mux failed';
+            job.reject(new Error(errMsg));
+            resetFFmpegWorker(errMsg);
+        }
     };
     ffmpegWorker.onerror = (err) => {
         resetFFmpegWorker(err && err.message ? err.message : 'FFmpeg worker crashed');
@@ -253,21 +258,31 @@ const pendingSandboxRequests = new Map();
 let sandboxLoaded = false;
 let sandboxLoadWaiters = [];
 
+function markSandboxReady() {
+    sandboxLoaded = true;
+    const waiters = sandboxLoadWaiters.splice(0);
+    waiters.forEach(w => w.resolve());
+}
+
 function initSandboxBridge() {
+    if (typeof document !== 'undefined' && document.readyState === 'complete') {
+        sandboxLoaded = true;
+    }
     const frame = document.getElementById('ytSandboxFrame');
     if (frame) {
-        frame.addEventListener('load', () => {
-            sandboxLoaded = true;
-            const waiters = sandboxLoadWaiters.splice(0);
-            waiters.forEach(w => w());
-        });
+        frame.addEventListener('load', markSandboxReady);
     }
     window.addEventListener('message', (event) => {
         const currentFrame = document.getElementById('ytSandboxFrame');
         if (!currentFrame || event.source !== currentFrame.contentWindow) return;
         if (event.origin !== 'null') return;
         const data = event.data;
-        if (!data || !data.id) return;
+        if (!data) return;
+        if (data.type === 'yt_sandbox_ready') {
+            markSandboxReady();
+            return;
+        }
+        if (!data.id) return;
         const pending = pendingSandboxRequests.get(data.id);
         if (!pending) return;
         clearTimeout(pending.timer);
@@ -278,9 +293,17 @@ function initSandboxBridge() {
 
 function waitForSandboxReady(timeoutMs = 3000) {
     if (sandboxLoaded) return Promise.resolve();
-    return new Promise((resolve) => {
-        const t = setTimeout(() => resolve(), Math.min(timeoutMs, 1500));
-        sandboxLoadWaiters.push(() => { clearTimeout(t); resolve(); });
+    return new Promise((resolve, reject) => {
+        const waiter = {
+            resolve: () => { clearTimeout(t); resolve(); },
+            reject:  (e) => { clearTimeout(t); reject(e); }
+        };
+        const t = setTimeout(() => {
+            const idx = sandboxLoadWaiters.indexOf(waiter);
+            if (idx >= 0) sandboxLoadWaiters.splice(idx, 1);
+            reject(new Error('Sandbox iframe timed out before becoming ready'));
+        }, timeoutMs);
+        sandboxLoadWaiters.push(waiter);
     });
 }
 

@@ -168,8 +168,16 @@
                 .filter(name => name !== param);
 
             for (const cand of helperMatches) {
-                const hRe = new RegExp(`(?:\\bvar|\\blet|\\bconst)\\s+${escapeRegExp(cand)}\\s*=\\s*\\{`);
-                const hm = hRe.exec(playerJs);
+                const escCand = escapeRegExp(cand);
+                const hPatterns = [
+                    new RegExp(`(?:\\bvar|\\blet|\\bconst|,|;)\\s*${escCand}\\s*=\\s*\\{`),
+                    new RegExp(`^\\s*${escCand}\\s*=\\s*\\{`, 'm')
+                ];
+                let hm = null;
+                for (const hRe of hPatterns) {
+                    hm = hRe.exec(playerJs);
+                    if (hm) break;
+                }
                 if (hm) {
                     const hBrace = hm.index + hm[0].length - 1;
                     const hObj = extractBalancedBraces(playerJs, hBrace);

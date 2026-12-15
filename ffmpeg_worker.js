@@ -49,6 +49,7 @@
         const outFile = `/out_${id}.${oExt}`;
 
         let core = null;
+        let failed = false;
         try {
             core = await getFFmpegCore();
             recentLogs.length = 0;
@@ -87,21 +88,26 @@
                 ? outRaw
                 : outRaw.slice();
 
-            safeUnlink(core.FS, outFile);
-
             self.postMessage({ id, ok: true, buffer: outCopy.buffer }, [outCopy.buffer]);
         } catch (err) {
-            if (core && core.FS) {
-                safeUnlink(core.FS, inV);
-                safeUnlink(core.FS, inA);
-                safeUnlink(core.FS, outFile);
-            }
-            if (!core) corePromise = null;
+            failed = true;
+            corePromise = null;
             self.postMessage({
                 id,
                 ok:    false,
                 error: err && err.message ? err.message : String(err)
             });
+        } finally {
+            if (core) {
+                if (failed && typeof core.reset === 'function') {
+                    try { core.reset(); } catch (e) {}
+                }
+                if (core.FS) {
+                    safeUnlink(core.FS, inV);
+                    safeUnlink(core.FS, inA);
+                    safeUnlink(core.FS, outFile);
+                }
+            }
         }
     };
 })();
