@@ -99,6 +99,11 @@ const downloadSelectedBtn = document.getElementById('downloadSelectedBtn');
 const grabSelectAllBtn    = document.getElementById('grabSelectAllBtn');
 const filterInput         = document.getElementById('filterInput');
 const grabCountLabel      = document.getElementById('grabCountLabel');
+const ytGrabHeader        = document.getElementById('ytGrabHeader');
+const ytGrabTitle         = document.getElementById('ytGrabTitle');
+const ytGrabMeta          = document.getElementById('ytGrabMeta');
+const ytGrabWarn          = document.getElementById('ytGrabWarn');
+let ytScanContext         = null;
 
 const historyContainer = document.getElementById('historyContainer');
 const toolClearHistory = document.getElementById('toolClearHistory');
@@ -562,12 +567,15 @@ function updateTaskRow(row, task, avgSpeed, queuedSorted, queuePositionMap) {
     let statusText;
     if (isConnecting) {
         statusText = 'CONNECTING…';
+    } else if (isAssembling && task.type === 'yt_muxed') {
+        statusText = 'MUXING…';
     } else if (isRunning) {
         statusText = formatSpeed(task.speed);
     } else {
         statusText = task.status.toUpperCase();
     }
     if (metaRight.textContent !== statusText) metaRight.textContent = statusText;
+    metaRight.title = (isError && task.errorMessage) ? task.errorMessage : '';
 
     const statusClass = isConnecting ? 'connecting' : (isComplete ? 'completed' : rawStatus);
     const newClass = `meta-right status-text ${statusClass}`;
@@ -1040,7 +1048,7 @@ grabList.addEventListener('click', (e) => {
         row.classList.toggle('selected');
         if (!row.classList.contains('selected')) {
             checkQueue = checkQueue.filter(q => { if (q.row === row) { q.item.isChecking = false; return false; } return true; });
-        } else if (item) {
+        } else if (item && !ytScanContext) {
             queueCheckItemSize(item, row);
         }
     } else {
@@ -1048,7 +1056,7 @@ grabList.addEventListener('click', (e) => {
         checkQueue.forEach(q => { q.item.isChecking = false; });
         checkQueue = [];
         row.classList.add('selected');
-        if (item) queueCheckItemSize(item, row);
+        if (item && !ytScanContext) queueCheckItemSize(item, row);
     }
     updateGrabberToolbarState();
 });
@@ -1140,8 +1148,107 @@ function renderGrab(items) {
     updateGrabberToolbarState();
 }
 
+function renderYouTubeGrab(items) {
+    grabList.innerHTML = '';
+    grabCountLabel.textContent = `Streams: ${items.length}`;
+    grabSelectAllBtn.querySelector('span').textContent = 'Select All';
+
+    if (!items.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty-state';
+        const p = document.createElement('p');
+        p.textContent = 'No matching streams found.';
+        empty.appendChild(p);
+        grabList.appendChild(empty);
+        return;
+    }
+
+    const HIGH_WASM_THRESHOLD = 800 * 1024 * 1024;
+    const frag = document.createDocumentFragment();
+    items.forEach(item => {
+        const streamUrl = item.requiresMux ? item.videoStream.url : item.stream.url;
+        const row       = document.createElement('div');
+        row.className   = 'grab-row';
+        row.dataset.url = streamUrl;
+        row.dataset.ytId = item.id;
+
+        const colChk = document.createElement('div');
+        colChk.className = 'col-chk';
+        const chkBox = document.createElement('div');
+        chkBox.className = 'chk-box';
+        colChk.appendChild(chkBox);
+
+        const icon = document.createElement('div');
+        icon.className = 'row-icon';
+        icon.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="5 3 19 12 5 21 5 3"></polygon></svg>`;
+
+        const details = document.createElement('div');
+        details.className = 'row-details';
+
+        const nameRow = document.createElement('div');
+        nameRow.className = 'file-name-row';
+        const nameEl  = document.createElement('div');
+        nameEl.className   = 'file-name';
+        nameEl.textContent = `${item.qualityLabel} • ${item.codecLabel} • ${item.outputExt.toUpperCase()}`;
+
+        const modeBadge = document.createElement('span');
+        modeBadge.className   = 'yt-badge';
+        modeBadge.textContent = item.requiresMux
+            ? 'Muxed (WASM)'
+            : (item.kind === 'audio' ? 'Audio Only' : 'Direct');
+
+        const copyBtn = document.createElement('button');
+        copyBtn.className = 'copy-url-btn';
+        copyBtn.title     = 'Copy URL';
+        copyBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
+
+        nameRow.appendChild(nameEl);
+        nameRow.appendChild(modeBadge);
+        if (item.requiresMux && item.size > HIGH_WASM_THRESHOLD) {
+            const warnBadge = document.createElement('span');
+            warnBadge.className   = 'yt-warn-badge';
+            warnBadge.textContent = '> 800 MB (High WASM RAM)';
+            nameRow.appendChild(warnBadge);
+        }
+        nameRow.appendChild(copyBtn);
+
+        const metaRow = document.createElement('div');
+        metaRow.className = 'grab-meta-row';
+        const sizeEl  = document.createElement('span');
+        sizeEl.className   = 'grab-size-info';
+        sizeEl.textContent = item.size > 0 ? formatBytes(item.size) : 'Unknown size';
+
+        const detailSub = document.createElement('span');
+        detailSub.className   = 'grab-url-sub';
+        detailSub.textContent = item.requiresMux
+            ? `• Video + ${item.audioCodec || 'Audio'} remux`
+            : `• Single stream`;
+
+        metaRow.appendChild(sizeEl);
+        metaRow.appendChild(detailSub);
+        details.appendChild(nameRow);
+        details.appendChild(metaRow);
+        row.appendChild(colChk);
+        row.appendChild(icon);
+        row.appendChild(details);
+        frag.appendChild(row);
+    });
+    grabList.appendChild(frag);
+    updateGrabberToolbarState();
+}
+
 function applyCurrentFilter() {
     const val = filterInput.value.toLowerCase();
+    if (ytScanContext) {
+        const list = ytScanContext.items || [];
+        if (!val) return renderYouTubeGrab(list);
+        return renderYouTubeGrab(list.filter(i =>
+            `${i.qualityLabel} ${i.codecLabel} ${i.outputExt} ${i.kind}`.toLowerCase().includes(val)
+        ));
+    }
     if (!val) return renderGrab(grabberLinks);
     renderGrab(grabberLinks.filter(i =>
         (i.url.split('/').pop() || '').toLowerCase().includes(val) || i.url.toLowerCase().includes(val)));
@@ -1162,19 +1269,73 @@ grabSelectAllBtn.onclick = () => {
         rows.forEach(r => {
             r.classList.add('selected');
             const item = grabberLinks.find(i => i.url === r.dataset.url);
-            if (item) queueCheckItemSize(item, r);
+            if (item && !ytScanContext) queueCheckItemSize(item, r);
         });
     }
     updateGrabberToolbarState();
 };
 
 downloadSelectedBtn.onclick = () => {
-    const urls = Array.from(grabList.querySelectorAll('.grab-row.selected')).map(r => r.dataset.url);
-    if (!urls.length) return showToast('Select files first');
+    const selectedRows = Array.from(grabList.querySelectorAll('.grab-row.selected'));
+    if (!selectedRows.length) return showToast('Select files first');
+
+    if (ytScanContext) {
+        let added = 0;
+        selectedRows.forEach(r => {
+            const item = ytScanContext.items.find(it => it.id === r.dataset.ytId);
+            if (item) {
+                chrome.runtime.sendMessage({
+                    action:  'add_yt_task',
+                    item,
+                    title:   ytScanContext.title,
+                    videoId: ytScanContext.videoId
+                });
+                added++;
+            }
+        });
+        if (!added) return showToast('Select streams first');
+        document.querySelector('[data-tab="dashboard"]').click();
+        showToast(`${added} YouTube stream(s) added`);
+        return;
+    }
+
+    const urls = selectedRows.map(r => r.dataset.url);
     chrome.runtime.sendMessage({ action: 'add_batch_tasks', urls });
     document.querySelector('[data-tab="dashboard"]').click();
     showToast(`${urls.length} task(s) added`);
 };
+
+function isYouTubeTabUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    try {
+        const u = new URL(rawUrl);
+        const host = u.hostname.toLowerCase();
+        if (!['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'].includes(host)) {
+            return false;
+        }
+        if (host === 'youtu.be') return u.pathname.length > 1;
+        if (u.pathname === '/watch') return !!u.searchParams.get('v');
+        return /^\/(shorts|embed)\/[a-zA-Z0-9_-]{6,20}/.test(u.pathname);
+    } catch (e) {
+        return false;
+    }
+}
+
+function runStandardContentScan(tabId, gen, grabResults, grabBlocked) {
+    chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] }, (results) => {
+        if (gen !== scanGeneration) return;
+        if (chrome.runtime.lastError || !results || !results[0]) {
+            grabResults.classList.add('hidden');
+            grabBlocked.classList.remove('hidden');
+            showToast('Cannot scan this page');
+            return;
+        }
+        grabberLinks = (results[0].result || []).map(link => ({
+            ...link, cachedSize: undefined, isChecking: false, cachedChecksum: '-'
+        }));
+        applyCurrentFilter();
+    });
+}
 
 async function performScan() {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -1182,6 +1343,8 @@ async function performScan() {
     const gen       = ++scanGeneration;
     checkQueue      = [];
     isCheckingQueue = false;
+    ytScanContext   = null;
+    if (ytGrabHeader) ytGrabHeader.classList.add('hidden');
     // FIX(P2-BUG-10): Reset filter on re-scan to avoid hiding new results
     filterInput.value = '';
     const grabInit    = document.getElementById('grabberInit');
@@ -1206,19 +1369,59 @@ async function performScan() {
     loading.appendChild(p);
     grabList.appendChild(loading);
 
-    chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] }, (results) => {
-        if (gen !== scanGeneration) return;
-        if (chrome.runtime.lastError || !results || !results[0]) {
-            grabResults.classList.add('hidden');
-            grabBlocked.classList.remove('hidden');
-            showToast('Cannot scan this page');
-            return;
-        }
-        grabberLinks = (results[0].result || []).map(link => ({
-            ...link, cachedSize: undefined, isChecking: false, cachedChecksum: '-'
-        }));
-        applyCurrentFilter();
-    });
+    if (isYouTubeTabUrl(tab.url || '')) {
+        chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', files: ['yt_page_probe.js'] }, (results) => {
+            if (gen !== scanGeneration) return;
+            if (chrome.runtime.lastError || !results || !results[0] || !results[0].result) {
+                grabResults.classList.add('hidden');
+                grabBlocked.classList.remove('hidden');
+                showToast('Cannot probe YouTube page');
+                return;
+            }
+            const probeData = results[0].result;
+            if (!probeData.isYouTube) {
+                runStandardContentScan(tab.id, gen, grabResults, grabBlocked);
+                return;
+            }
+            chrome.runtime.sendMessage({ action: 'resolve_yt_streams', tabId: tab.id, probeData }, (res) => {
+                if (gen !== scanGeneration) return;
+                if (chrome.runtime.lastError || !res || !res.ok) {
+                    grabList.innerHTML = '';
+                    const errBox = document.createElement('div');
+                    errBox.className = 'empty-state';
+                    const ep = document.createElement('p');
+                    ep.textContent = (res && res.error) ? res.error : 'Could not resolve YouTube streams.';
+                    errBox.appendChild(ep);
+                    grabList.appendChild(errBox);
+                    return;
+                }
+                ytScanContext = {
+                    videoId:         res.videoId,
+                    title:           res.title,
+                    durationSeconds: res.durationSeconds,
+                    warning:         res.warning,
+                    items:           res.items || []
+                };
+                if (ytGrabHeader) {
+                    ytGrabHeader.classList.remove('hidden');
+                    ytGrabTitle.textContent = res.title || 'YouTube Video';
+                    const durText = res.durationSeconds ? formatTime(res.durationSeconds) : '-';
+                    ytGrabMeta.textContent = `Duration: ${durText} • ${ytScanContext.items.length} stream options`;
+                    if (res.warning) {
+                        ytGrabWarn.textContent = res.warning;
+                        ytGrabWarn.classList.remove('hidden');
+                    } else {
+                        ytGrabWarn.classList.add('hidden');
+                    }
+                }
+                grabberLinks = ytScanContext.items;
+                applyCurrentFilter();
+            });
+        });
+        return;
+    }
+
+    runStandardContentScan(tab.id, gen, grabResults, grabBlocked);
 }
 
 function formatBytes(bytes) {
