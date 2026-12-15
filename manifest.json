@@ -16,8 +16,17 @@
     "contextMenus",
     "clipboardRead",
     "notifications",
-    "alarms"
+    "alarms",
+    "webRequest"
   ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; object-src 'self';"
+  },
+  "sandbox": {
+    "pages": [
+      "yt_sandbox.html"
+    ]
+  },
   "host_permissions": [
     "<all_urls>"
   ],
