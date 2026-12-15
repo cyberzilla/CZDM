@@ -52,18 +52,24 @@
     function sanitizeFormatList(list) {
         if (!Array.isArray(list)) return [];
         return list.map((f) => ({
-            itag:            f.itag,
-            url:             f.url || null,
-            signatureCipher: f.signatureCipher || null,
-            cipher:          f.cipher || null,
-            mimeType:        f.mimeType || '',
-            qualityLabel:    f.qualityLabel || '',
-            height:          f.height || 0,
-            fps:             f.fps || 0,
-            bitrate:         f.bitrate || 0,
-            contentLength:   f.contentLength || null,
-            audioChannels:   Number(f.audioChannels) || 0,
-            audioTrack:      f.audioTrack ? { audioIsDefault: f.audioTrack.audioIsDefault !== false } : null
+            itag:             f.itag,
+            url:              f.url || null,
+            signatureCipher:  f.signatureCipher || null,
+            cipher:           f.cipher || null,
+            mimeType:         f.mimeType || '',
+            qualityLabel:     f.qualityLabel || '',
+            width:            f.width || 0,
+            height:           f.height || 0,
+            fps:              f.fps || 0,
+            bitrate:          f.bitrate || 0,
+            contentLength:    f.contentLength || null,
+            lastModified:     f.lastModified || '',
+            approxDurationMs: f.approxDurationMs || '',
+            xtags:            f.xtags || '',
+            audioQuality:     f.audioQuality || '',
+            audioChannels:    Number(f.audioChannels) || 0,
+            audioTrack:       f.audioTrack ? { audioIsDefault: f.audioTrack.audioIsDefault !== false } : null,
+            colorInfo:        f.colorInfo || null
         }));
     }
 
@@ -191,10 +197,30 @@
         return null;
     }
 
+    function extractSabrMeta(resp) {
+        const sd = resp && resp.streamingData;
+        const sabrUrl = sd && sd.serverAbrStreamingUrl;
+        const ustreamerConfig = resp && resp.playerConfig && resp.playerConfig.mediaCommonConfig
+            && resp.playerConfig.mediaCommonConfig.mediaUstreamerRequestConfig
+            && resp.playerConfig.mediaCommonConfig.mediaUstreamerRequestConfig.videoPlaybackUstreamerConfig;
+        const adaptive = Array.isArray(sd && sd.adaptiveFormats) ? sd.adaptiveFormats : [];
+        if (!sabrUrl || !ustreamerConfig || adaptive.length === 0) return null;
+        const cfgCtx = getCfg('INNERTUBE_CONTEXT');
+        const clientVersion = getCfg('INNERTUBE_CLIENT_VERSION')
+            || (cfgCtx && cfgCtx.client && cfgCtx.client.clientVersion)
+            || null;
+        return {
+            serverAbrStreamingUrl: sabrUrl,
+            ustreamerConfig,
+            clientVersion
+        };
+    }
+
     const innertubeApiKey = getCfg('INNERTUBE_API_KEY') || null;
     const playerJsUrl = getPlayerJsUrl();
+    const webSabrMeta = extractSabrMeta(playerResponse);
 
-    if (!hasUsableAdaptivePair(playerResponse && playerResponse.streamingData) && innertubeApiKey) {
+    if (!hasUsableAdaptivePair(playerResponse && playerResponse.streamingData) && !webSabrMeta && innertubeApiKey) {
         const mobileResp = await fetchMobilePlayerResponse(videoId, innertubeApiKey);
         if (mobileResp) {
             const baseSd = (playerResponse && playerResponse.streamingData) || {};
@@ -250,6 +276,7 @@
 
     const details = playerResponse.videoDetails || {};
     const sd = playerResponse.streamingData || {};
+    const sabrMeta = extractSabrMeta(playerResponse);
 
     return {
         isYouTube:       true,
@@ -258,6 +285,7 @@
         durationSeconds: Number(details.lengthSeconds) || 0,
         playerJsUrl,
         innertubeApiKey,
+        sabr:            sabrMeta,
         formats:         sanitizeFormatList(sd.formats),
         adaptiveFormats: sanitizeFormatList(sd.adaptiveFormats)
     };

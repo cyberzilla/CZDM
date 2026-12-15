@@ -307,23 +307,27 @@ function waitForSandboxReady(timeoutMs = 3000) {
     });
 }
 
-async function evalInSandbox(payload, timeoutMs = 5000) {
+async function evalInSandbox(payload, timeoutMs) {
+    const effectiveTimeout = timeoutMs || (payload && payload.useEjs ? 15000 : 5000);
     const frame = document.getElementById('ytSandboxFrame');
     if (!frame || !frame.contentWindow) {
         throw new Error('Sandbox frame unavailable');
     }
-    await waitForSandboxReady(timeoutMs);
+    await waitForSandboxReady(effectiveTimeout);
 
     const id = crypto.randomUUID();
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
             pendingSandboxRequests.delete(id);
             reject(new Error('Sandbox cipher evaluation timed out'));
-        }, timeoutMs);
+        }, effectiveTimeout);
         pendingSandboxRequests.set(id, { resolve, reject, timer });
         frame.contentWindow.postMessage({
             id,
             type:          'eval_cipher',
+            useEjs:        !!payload.useEjs,
+            playerJsUrl:   payload.playerJsUrl || null,
+            playerJs:      payload.playerJs || null,
             sigCode:       payload.sigCode || null,
             sigHelperName: payload.sigHelperName || null,
             nCode:         payload.nCode || null,

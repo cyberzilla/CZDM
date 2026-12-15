@@ -1286,6 +1286,8 @@ downloadSelectedBtn.onclick = () => {
             if (item) {
                 chrome.runtime.sendMessage({
                     action:  'add_yt_task',
+                    tabId:   ytScanContext.tabId,
+                    sabr:    ytScanContext.sabr || null,
                     item,
                     title:   ytScanContext.title,
                     videoId: ytScanContext.videoId
@@ -1396,10 +1398,12 @@ async function performScan() {
                     return;
                 }
                 ytScanContext = {
+                    tabId:           tab.id,
                     videoId:         res.videoId,
                     title:           res.title,
                     durationSeconds: res.durationSeconds,
                     warning:         res.warning,
+                    sabr:            res.sabr || null,
                     items:           res.items || []
                 };
                 if (ytGrabHeader) {

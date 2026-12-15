@@ -1,6 +1,81 @@
 (function () {
     'use strict';
 
+    const PREPROC_MAX = 3;
+    const preprocessedCache = new Map();
+
+    function evalWithEjs(msg) {
+        const jscApi = (typeof jsc !== 'undefined' && jsc) || (typeof self !== 'undefined' && self.jsc);
+        if (!jscApi || typeof jscApi.default !== 'function') {
+            return { ok: false, error: 'EJS solver not loaded in sandbox' };
+        }
+        const items = Array.isArray(msg.items) ? msg.items : [];
+        const sSet = new Set();
+        const nSet = new Set();
+        for (const item of items) {
+            if (item && item.s) sSet.add(item.s);
+            if (item && item.n) nSet.add(item.n);
+        }
+        const requests = [];
+        if (sSet.size > 0) requests.push({ type: 'sig', challenges: Array.from(sSet) });
+        if (nSet.size > 0) requests.push({ type: 'n', challenges: Array.from(nSet) });
+
+        if (requests.length === 0) {
+            return { ok: true, results: items.map(it => ({ index: it.index, sig: null, n: null, sigError: null, nError: null })) };
+        }
+
+        const cacheKey = msg.playerJsUrl || '';
+        const cached = cacheKey ? preprocessedCache.get(cacheKey) : null;
+        if (!cached && !msg.playerJs) {
+            return { ok: false, error: 'Missing playerJs source for EJS solver' };
+        }
+
+        const input = cached
+            ? { type: 'preprocessed', preprocessed_player: cached, requests }
+            : { type: 'player', player: msg.playerJs, requests, output_preprocessed: !!cacheKey };
+
+        const output = jscApi.default(input);
+        if (!output || output.type === 'error') {
+            return { ok: false, error: output?.error || 'EJS solver execution failed' };
+        }
+        if (cacheKey && output.preprocessed_player) {
+            if (preprocessedCache.has(cacheKey)) preprocessedCache.delete(cacheKey);
+            if (preprocessedCache.size >= PREPROC_MAX) {
+                preprocessedCache.delete(preprocessedCache.keys().next().value);
+            }
+            preprocessedCache.set(cacheKey, output.preprocessed_player);
+        }
+
+        const sigMap = new Map();
+        const nMap = new Map();
+        let sigSolveErr = null;
+        let nSolveErr = null;
+        const responses = Array.isArray(output.responses) ? output.responses : [];
+        for (let i = 0; i < requests.length; i++) {
+            const reqType = requests[i].type;
+            const resp = responses[i];
+            if (!resp || resp.type !== 'result' || !resp.data) {
+                const errStr = resp?.error || `EJS ${reqType} solver failed`;
+                if (reqType === 'sig') sigSolveErr = errStr;
+                else nSolveErr = errStr;
+                continue;
+            }
+            const targetMap = reqType === 'sig' ? sigMap : nMap;
+            for (const [k, v] of Object.entries(resp.data)) {
+                targetMap.set(k, v);
+            }
+        }
+
+        const results = items.map((item) => ({
+            index:    item.index,
+            sig:      item.s && sigMap.has(item.s) ? String(sigMap.get(item.s)) : (item.s ? null : null),
+            n:        item.n && nMap.has(item.n) ? String(nMap.get(item.n)) : (item.n ? null : null),
+            sigError: item.s ? (sigMap.has(item.s) ? null : (sigSolveErr || 'Unresolved sig')) : null,
+            nError:   item.n ? (nMap.has(item.n) ? null : (nSolveErr || 'Unresolved n')) : null
+        }));
+        return { ok: true, results, sigCompileError: sigSolveErr, nCompileError: nSolveErr };
+    }
+
     function compileTransform(code) {
         if (!code || typeof code !== 'string') return null;
         const trimmed = code.trim();
@@ -23,6 +98,20 @@
 
         const msg = event.data;
         if (!msg || msg.type !== 'eval_cipher') return;
+
+        if (msg.useEjs) {
+            try {
+                const ejsRes = evalWithEjs(msg);
+                event.source.postMessage({ id: msg.id, ...ejsRes }, event.origin);
+            } catch (err) {
+                event.source.postMessage({
+                    id: msg.id,
+                    ok: false,
+                    error: err && err.message ? err.message : String(err)
+                }, event.origin);
+            }
+            return;
+        }
 
         let sigFn = null;
         let nFn   = null;

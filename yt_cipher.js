@@ -282,17 +282,20 @@
         return 0;
     }
 
-    function normalizeStreamEntry(fmt) {
+    function normalizeStreamEntry(fmt, allowSabr = false) {
         if (!fmt) return null;
         if (fmt.url) {
-            return { rawUrl: fmt.url, s: null, sp: null, itag: fmt.itag };
+            return { rawUrl: fmt.url, s: null, sp: null, itag: fmt.itag, isSabr: false };
         }
         const cipherStr = fmt.signatureCipher || fmt.cipher;
         if (cipherStr) {
             const parsed = parseSignatureCipher(cipherStr);
             if (parsed) {
-                return { rawUrl: parsed.url, s: parsed.s, sp: parsed.sp, itag: fmt.itag };
+                return { rawUrl: parsed.url, s: parsed.s, sp: parsed.sp, itag: fmt.itag, isSabr: false };
             }
+        }
+        if (allowSabr && fmt.itag && String(fmt.mimeType || '').includes('/')) {
+            return { rawUrl: null, s: null, sp: null, itag: fmt.itag, isSabr: true, formatMeta: fmt };
         }
         return null;
     }
@@ -301,13 +304,14 @@
         const adaptive = Array.isArray(probeData?.adaptiveFormats) ? probeData.adaptiveFormats : [];
         const progressive = Array.isArray(probeData?.formats) ? probeData.formats : [];
         const duration = Number(probeData?.durationSeconds) || 0;
+        const hasSabr = !!(probeData?.sabr && probeData.sabr.serverAbrStreamingUrl && probeData.sabr.ustreamerConfig);
 
         const SURROUND_AUDIO_ITAGS = new Set([256, 258, 327, 328, 380]);
         const audioTracks = [];
         for (const fmt of adaptive) {
             const mime = String(fmt.mimeType || '').toLowerCase();
             if (!mime.startsWith('audio/')) continue;
-            const stream = normalizeStreamEntry(fmt);
+            const stream = normalizeStreamEntry(fmt, hasSabr);
             if (!stream) continue;
             const container = parseContainer(mime);
             const codec = parseCodecFamily(mime);
@@ -343,7 +347,7 @@
         for (const fmt of adaptive) {
             const mime = String(fmt.mimeType || '').toLowerCase();
             if (!mime.startsWith('video/')) continue;
-            const stream = normalizeStreamEntry(fmt);
+            const stream = normalizeStreamEntry(fmt, hasSabr);
             if (!stream) continue;
             const height = Number(fmt.height) || 0;
             if (height <= 0) continue;
@@ -384,6 +388,7 @@
                 id: `mux_${v.fmt.itag}_${pairedAudio.fmt.itag}`,
                 kind: 'muxed',
                 requiresMux: true,
+                isSabr: !!(v.stream.isSabr || pairedAudio.stream.isSabr),
                 itag: v.fmt.itag,
                 audioItag: pairedAudio.fmt.itag,
                 height: v.height,
@@ -438,6 +443,7 @@
                 id: `audio_${a.fmt.itag}`,
                 kind: 'audio',
                 requiresMux: false,
+                isSabr: !!a.stream.isSabr,
                 itag: a.fmt.itag,
                 height: 0,
                 fps: 0,

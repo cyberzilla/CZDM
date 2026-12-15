@@ -15,8 +15,13 @@
 //   - [BUG] Error handling untuk saveState dan garbage collector.
 // =============================================================================
 
-if (typeof importScripts === 'function' && typeof CzdmYtCipher === 'undefined') {
-    try { importScripts('yt_cipher.js'); } catch (e) { console.error('CzDM: Failed to load yt_cipher.js:', e); }
+if (typeof importScripts === 'function') {
+    if (typeof CzdmSabr === 'undefined') {
+        try { importScripts('vendor/sabr.min.js'); } catch (e) { console.error('CzDM: Failed to load vendor/sabr.min.js:', e); }
+    }
+    if (typeof CzdmYtCipher === 'undefined') {
+        try { importScripts('yt_cipher.js'); } catch (e) { console.error('CzDM: Failed to load yt_cipher.js:', e); }
+    }
 }
 
 const DB_NAME      = 'CZDM_DB';
@@ -41,6 +46,8 @@ let activeAssemblyTaskId     = null;
 const cancelledAssemblyIds   = new Set();
 let offscreenCreatingPromise = null;
 const potCache               = new Map();
+const sabrSessionCache       = new Map();
+const tabActiveVideo         = new Map();
 const playerJsCache          = new Map();
 
 const bwThrottle = {
@@ -752,32 +759,120 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
     }
 });
 
+function bytesToBase64Url(u8) {
+    let bin = '';
+    for (let i = 0; i < u8.length; i++) {
+        bin += String.fromCharCode(u8[i]);
+    }
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function setLruCacheEntry(map, key, val, maxEntries = YT_POT_MAX) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    if (map.size > maxEntries) {
+        map.delete(map.keys().next().value);
+    }
+}
+
 if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
-    chrome.webRequest.onBeforeRequest.addListener((details) => {
+    const handleGooglevideoRequest = (details) => {
         try {
             const u = new URL(details.url);
-            const pot = u.searchParams.get('pot');
-            if (!pot) return;
-            const videoId = u.searchParams.get('docid') || '';
             const now = Date.now();
-            const setEntry = (key) => {
-                if (potCache.has(key)) potCache.delete(key);
-                potCache.set(key, { pot, updatedAt: now });
-                if (potCache.size > YT_POT_MAX) {
-                    const oldestKey = potCache.keys().next().value;
-                    potCache.delete(oldestKey);
+            const docVideoId = u.searchParams.get('docid') || '';
+            const tabId = (typeof details.tabId === 'number' && details.tabId >= 0) ? details.tabId : -1;
+            const streamId = u.searchParams.get('id') || '';
+
+            const pot = u.searchParams.get('pot');
+            if (pot) {
+                if (docVideoId) {
+                    if (tabId >= 0) setLruCacheEntry(potCache, `${tabId}:${docVideoId}`, { pot, updatedAt: now });
+                    setLruCacheEntry(potCache, `video:${docVideoId}`, { pot, updatedAt: now });
+                } else if (tabId >= 0) {
+                    setLruCacheEntry(potCache, `tab:${tabId}`, { pot, updatedAt: now });
                 }
-            };
-            if (videoId) {
-                if (typeof details.tabId === 'number' && details.tabId >= 0) {
-                    setEntry(`${details.tabId}:${videoId}`);
+            }
+
+            if (details.method === 'POST'
+                && !u.searchParams.get('oad')
+                && details.requestBody
+                && Array.isArray(details.requestBody.raw)
+                && details.requestBody.raw.length > 0
+                && typeof CzdmSabr !== 'undefined'
+                && CzdmSabr.VideoPlaybackAbrRequest) {
+                let totalLen = 0;
+                const chunks = [];
+                for (const part of details.requestBody.raw) {
+                    if (part && part.bytes) {
+                        const view = new Uint8Array(part.bytes);
+                        chunks.push(view);
+                        totalLen += view.byteLength;
+                    }
                 }
-                setEntry(`video:${videoId}`);
-            } else if (typeof details.tabId === 'number' && details.tabId >= 0) {
-                setEntry(`tab:${details.tabId}`);
+                if (totalLen > 0) {
+                    const combined = new Uint8Array(totalLen);
+                    let pos = 0;
+                    for (const c of chunks) {
+                        combined.set(c, pos);
+                        pos += c.byteLength;
+                    }
+                    const dec = CzdmSabr.VideoPlaybackAbrRequest.decode(combined);
+                    const rawPot = dec && dec.streamerContext && dec.streamerContext.poToken;
+                    if (rawPot && rawPot.length > 30) {
+                        const entry = {
+                            poTokenB64: bytesToBase64Url(rawPot),
+                            clientInfo: dec.streamerContext.clientInfo ? { ...dec.streamerContext.clientInfo } : null,
+                            streamId,
+                            updatedAt:  now
+                        };
+                        const resolvedVid = docVideoId || (tabId >= 0 ? tabActiveVideo.get(tabId) || '' : '');
+                        if (streamId) setLruCacheEntry(sabrSessionCache, `id:${streamId}`, entry);
+                        if (resolvedVid) {
+                            if (tabId >= 0) setLruCacheEntry(sabrSessionCache, `${tabId}:${resolvedVid}`, entry);
+                            setLruCacheEntry(sabrSessionCache, `video:${resolvedVid}`, entry);
+                        }
+                        if (tabId >= 0) setLruCacheEntry(sabrSessionCache, `tab:${tabId}`, entry);
+                    }
+                }
             }
         } catch (e) {}
-    }, { urls: ['*://*.googlevideo.com/videoplayback*'] });
+    };
+
+    const wrFilter = { urls: ['*://*.googlevideo.com/videoplayback*'] };
+    try {
+        chrome.webRequest.onBeforeRequest.addListener(handleGooglevideoRequest, wrFilter, ['requestBody']);
+    } catch (e) {
+        chrome.webRequest.onBeforeRequest.addListener(handleGooglevideoRequest, wrFilter);
+    }
+}
+
+function getCachedSabrSession(tabId, videoId, sabrUrl, minUpdatedAt = 0) {
+    const now = Date.now();
+    let streamId = '';
+    try {
+        if (sabrUrl) streamId = new URL(sabrUrl).searchParams.get('id') || '';
+    } catch (e) {}
+    const candidates = [];
+    if (streamId) candidates.push(`id:${streamId}`);
+    if (typeof tabId === 'number' && tabId >= 0 && videoId) candidates.push(`${tabId}:${videoId}`);
+    if (videoId) candidates.push(`video:${videoId}`);
+    if (minUpdatedAt > 0 && typeof tabId === 'number' && tabId >= 0) candidates.push(`tab:${tabId}`);
+    for (const key of candidates) {
+        const entry = sabrSessionCache.get(key);
+        if (!entry) continue;
+        if (now - entry.updatedAt > YT_POT_TTL_MS) {
+            sabrSessionCache.delete(key);
+            continue;
+        }
+        if (entry.updatedAt >= minUpdatedAt) {
+            if (key.startsWith('tab:') && streamId && entry.streamId && entry.streamId !== streamId) {
+                continue;
+            }
+            return entry;
+        }
+    }
+    return null;
 }
 
 function getCachedPot(tabId, videoId) {
@@ -1069,7 +1164,7 @@ async function handleCheckUrl(rawUrl, sendResponse) {
 
 async function getYouTubeCipherPair(playerJsUrl) {
     if (!playerJsUrl || typeof playerJsUrl !== 'string') {
-        return { sigCode: null, sigHelperName: null, nCode: null };
+        return { sigCode: null, sigHelperName: null, nCode: null, playerJsText: null, resolvedUrl: null };
     }
     let resolvedUrl = playerJsUrl;
     if (resolvedUrl.startsWith('/')) {
@@ -1078,10 +1173,10 @@ async function getYouTubeCipherPair(playerJsUrl) {
     try {
         const u = new URL(resolvedUrl);
         if (u.protocol !== 'https:' || u.hostname !== 'www.youtube.com') {
-            return { sigCode: null, sigHelperName: null, nCode: null };
+            return { sigCode: null, sigHelperName: null, nCode: null, playerJsText: null, resolvedUrl: null };
         }
     } catch (e) {
-        return { sigCode: null, sigHelperName: null, nCode: null };
+        return { sigCode: null, sigHelperName: null, nCode: null, playerJsText: null, resolvedUrl: null };
     }
 
     if (playerJsCache.has(resolvedUrl)) {
@@ -1091,11 +1186,11 @@ async function getYouTubeCipherPair(playerJsUrl) {
     const resp = await fetch(resolvedUrl);
     if (!resp.ok) {
         try { resp.body?.cancel(); } catch (e) {}
-        return { sigCode: null, sigHelperName: null, nCode: null };
+        return { sigCode: null, sigHelperName: null, nCode: null, playerJsText: null, resolvedUrl };
     }
     const text = await resp.text();
-    const extracted = CzdmYtCipher.extractCipherFunctions(text);
-    if (playerJsCache.size >= 10) {
+    const extracted = { ...CzdmYtCipher.extractCipherFunctions(text), playerJsText: text, resolvedUrl };
+    if (playerJsCache.size >= 5) {
         playerJsCache.delete(playerJsCache.keys().next().value);
     }
     playerJsCache.set(resolvedUrl, extracted);
@@ -1230,6 +1325,9 @@ async function handleResolveYtStreams(msg, sendResponse) {
     }
 
     let activeProbe = probeData;
+    if (typeof msg.tabId === 'number' && msg.tabId >= 0 && activeProbe.videoId) {
+        setLruCacheEntry(tabActiveVideo, msg.tabId, activeProbe.videoId, 50);
+    }
     let paired = CzdmYtCipher.pairYouTubeFormats(activeProbe);
     let items = paired.items || [];
 
@@ -1247,11 +1345,11 @@ async function handleResolveYtStreams(msg, sendResponse) {
         return;
     }
 
-    // Collect unique stream refs across paired and single-stream items
+    // Collect unique non-SABR stream refs and optional SABR control URL needing s/n challenges
     const streamRefs = [];
     const seenRef = new Set();
     const registerRef = (ref) => {
-        if (!ref || !ref.rawUrl || seenRef.has(ref)) return;
+        if (!ref || ref.isSabr || !ref.rawUrl || seenRef.has(ref)) return;
         seenRef.add(ref);
         let nParam = null;
         try {
@@ -1269,31 +1367,61 @@ async function handleResolveYtStreams(msg, sendResponse) {
         }
     }
 
-    const needsCipher = streamRefs.some(r => r.s || r.n);
+    const sabrMeta = activeProbe.sabr && activeProbe.sabr.serverAbrStreamingUrl ? { ...activeProbe.sabr } : null;
+    let sabrNParam = null;
+    if (sabrMeta) {
+        try {
+            sabrNParam = new URL(sabrMeta.serverAbrStreamingUrl).searchParams.get('n');
+        } catch (e) {}
+    }
+
+    const needAnyS = streamRefs.some(r => !!r.s);
+    const needAnyN = streamRefs.some(r => !!r.n) || !!sabrNParam;
+    const needsCipher = needAnyS || needAnyN;
+
     let warning = null;
-    let cipherData = { sigCode: null, sigHelperName: null, nCode: null };
+    let cipherData = { sigCode: null, sigHelperName: null, nCode: null, playerJsText: null, resolvedUrl: null };
 
     if (needsCipher && activeProbe.playerJsUrl) {
         try {
             cipherData = await getYouTubeCipherPair(activeProbe.playerJsUrl);
         } catch (e) {
-            cipherData = { sigCode: null, sigHelperName: null, nCode: null };
+            cipherData = { sigCode: null, sigHelperName: null, nCode: null, playerJsText: null, resolvedUrl: null };
         }
     }
 
-    const needSandboxEval = streamRefs.some(r => (r.s && cipherData.sigCode) || (r.n && cipherData.nCode));
+    const canUseRegex = (!needAnyS || !!cipherData.sigCode) && (!needAnyN || !!cipherData.nCode);
+    const useEjsSolver = needsCipher && !canUseRegex && !!cipherData.playerJsText;
     const evalMap = new Map();
+    const SABR_EVAL_IDX = -1;
+
+    const evalItems = streamRefs
+        .filter(r => r.s || r.n)
+        .map((r) => ({ index: streamRefs.indexOf(r), s: r.s, n: r.n }));
+    if (sabrNParam) {
+        evalItems.push({ index: SABR_EVAL_IDX, s: null, n: sabrNParam });
+    }
+
+    const needSandboxEval = evalItems.length > 0 && (canUseRegex || useEjsSolver);
 
     if (needSandboxEval) {
         try {
             await ensureOffscreenDocument('YouTube cipher evaluation');
-            const evalPayload = {
-                action:        'eval_yt_cipher',
-                sigCode:       cipherData.sigCode,
-                sigHelperName: cipherData.sigHelperName,
-                nCode:         cipherData.nCode,
-                items:         streamRefs.map((r, idx) => ({ index: idx, s: r.s, n: r.n }))
-            };
+            const evalPayload = useEjsSolver
+                ? {
+                    action:      'eval_yt_cipher',
+                    useEjs:      true,
+                    playerJsUrl: cipherData.resolvedUrl,
+                    playerJs:    cipherData.playerJsText,
+                    items:       evalItems
+                }
+                : {
+                    action:        'eval_yt_cipher',
+                    sigCode:       cipherData.sigCode,
+                    sigHelperName: cipherData.sigHelperName,
+                    nCode:         cipherData.nCode,
+                    items:         evalItems
+                };
             const evalRes = await chrome.runtime.sendMessage(evalPayload);
             if (evalRes && evalRes.ok && Array.isArray(evalRes.results)) {
                 evalRes.results.forEach(r => evalMap.set(r.index, r));
@@ -1313,7 +1441,7 @@ async function handleResolveYtStreams(msg, sendResponse) {
         if (!ref || !ref.rawUrl) return null;
         const evalResult = evalMap.get(idx);
         if (ref.s) {
-            if (!cipherData.sigCode || !evalResult || evalResult.sigError || !evalResult.sig || evalResult.sig === ref.s) {
+            if (!evalResult || evalResult.sigError || !evalResult.sig || evalResult.sig === ref.s) {
                 droppedCiphered = true;
                 return null;
             }
@@ -1325,7 +1453,7 @@ async function handleResolveYtStreams(msg, sendResponse) {
             }
             const origN = u.searchParams.get('n');
             if (origN) {
-                if (cipherData.nCode && evalResult && !evalResult.nError && evalResult.n) {
+                if (evalResult && !evalResult.nError && evalResult.n) {
                     u.searchParams.set('n', evalResult.n);
                 } else {
                     unpatchedN = true;
@@ -1342,10 +1470,29 @@ async function handleResolveYtStreams(msg, sendResponse) {
         }
     };
 
+    if (sabrMeta && sabrNParam) {
+        const sabrEval = evalMap.get(SABR_EVAL_IDX);
+        if (sabrEval && !sabrEval.nError && sabrEval.n) {
+            try {
+                const su = new URL(sabrMeta.serverAbrStreamingUrl);
+                su.searchParams.set('n', sabrEval.n);
+                sabrMeta.serverAbrStreamingUrl = su.toString();
+            } catch (e) {
+                unpatchedN = true;
+            }
+        } else {
+            unpatchedN = true;
+        }
+    }
+
     const refIndex = new Map(streamRefs.map((entry, idx) => [entry.ref, idx]));
     const resolvedItems = [];
 
     for (const item of items) {
+        if (item.isSabr) {
+            resolvedItems.push(item);
+            continue;
+        }
         if (item.requiresMux) {
             const vUrl = resolveStreamRef(item.videoStream, refIndex.get(item.videoStream));
             const aUrl = resolveStreamRef(item.audioStream, refIndex.get(item.audioStream));
@@ -1383,6 +1530,7 @@ async function handleResolveYtStreams(msg, sendResponse) {
         videoId:         activeProbe.videoId,
         title:           activeProbe.title || 'YouTube Video',
         durationSeconds: activeProbe.durationSeconds || 0,
+        sabr:            sabrMeta,
         items:           resolvedItems,
         warning
     });
@@ -1395,6 +1543,85 @@ async function queueYouTubeTask(msg) {
     const filename = sanitizeFilename(
         CzdmYtCipher.buildYouTubeFilename(title, item.qualityLabel, item.outputExt)
     );
+
+    if (item.isSabr && msg.sabr && isValidHttpUrl(msg.sabr.serverAbrStreamingUrl) && msg.sabr.ustreamerConfig) {
+        for (const t of tasks.values()) {
+            if (t.sabrConfig
+                && t.sabrConfig.videoId === msg.videoId
+                && t.muxMeta?.itemId === item.id
+                && ['queued', 'running', 'assembling', 'paused'].includes(t.status)) {
+                return;
+            }
+        }
+        const isMux = !!item.requiresMux;
+        const id = crypto.randomUUID();
+        const formats = isMux
+            ? [item.videoStream?.formatMeta, item.audioStream?.formatMeta].filter(Boolean)
+            : [item.stream?.formatMeta].filter(Boolean);
+        if (formats.length === 0) return;
+
+        const mime = item.outputExt === 'webm'
+            ? (isMux ? 'video/webm' : 'audio/webm')
+            : (item.outputExt === 'mkv' ? 'video/x-matroska' : (isMux ? 'video/mp4' : 'audio/mp4'));
+
+        const task = {
+            id,
+            type:             isMux ? 'yt_muxed' : 'yt_sabr_single',
+            url:              msg.sabr.serverAbrStreamingUrl,
+            filename,
+            loaded:           0,
+            total:            item.size || 0,
+            status:           'queued',
+            startTime:        Date.now(),
+            isResumable:      false,
+            useCredentials:   false,
+            threads:          [],
+            speed:            0,
+            prevLoaded:       0,
+            remainingTime:    -1,
+            downloadDuration: 0,
+            serverHash:       '-',
+            sha256:           '-',
+            localCrc32:       '-',
+            mime,
+            downloadId:       null,
+            retryCount:       0,
+            isConnecting:     false,
+            priority:         getNextPriority(),
+            sabrConfig: {
+                videoId:               msg.videoId || '',
+                tabId:                 typeof msg.tabId === 'number' ? msg.tabId : -1,
+                serverAbrStreamingUrl: msg.sabr.serverAbrStreamingUrl,
+                ustreamerConfig:       msg.sabr.ustreamerConfig,
+                clientVersion:         msg.sabr.clientVersion || '2.20261214.11.00',
+                videoItag:             isMux ? item.itag : null,
+                audioItag:             isMux ? item.audioItag : item.itag,
+                formats
+            },
+            muxMeta: {
+                videoId:      msg.videoId || '',
+                itemId:       item.id || '',
+                qualityLabel: item.qualityLabel || '',
+                codecLabel:   item.codecLabel || '',
+                videoExt:     item.videoExt || 'mp4',
+                audioExt:     item.audioExt || 'm4a',
+                outputExt:    item.outputExt || 'mp4'
+            },
+            videoStream: isMux ? {
+                url: '', finalUrl: '', storageId: `${id}:v`,
+                total: 0, loaded: 0, isResumable: false, serverHash: '-', threads: [], complete: false
+            } : null,
+            audioStream: isMux ? {
+                url: '', finalUrl: '', storageId: `${id}:a`,
+                total: 0, loaded: 0, isResumable: false, serverHash: '-', threads: [], complete: false
+            } : null
+        };
+        tasks.set(id, task);
+        saveState(true);
+        broadcast();
+        processQueue();
+        return;
+    }
 
     if (!item.requiresMux) {
         if (item.stream && isValidHttpUrl(item.stream.url)) {
@@ -1578,6 +1805,222 @@ async function probeAndInitStream(task, streamObj, signal, maxThreadsAllowed) {
     }
 }
 
+async function ensureSabrPoToken(tabId, videoId, sabrUrl, signal) {
+    const existing = getCachedSabrSession(tabId, videoId, sabrUrl, 0);
+    if (existing) return existing;
+
+    if (typeof tabId !== 'number' || tabId < 0 || !chrome.scripting || typeof chrome.scripting.executeScript !== 'function') {
+        const err = new Error('Play the YouTube video briefly (~1s) in Chrome so CzDM can capture its stream token, then retry.');
+        err.fatalNoRetry = true;
+        throw err;
+    }
+
+    const nudgeStartedAt = Date.now();
+    let nudgeState = { nudged: false, wasMuted: false };
+    try {
+        const res = await chrome.scripting.executeScript({
+            target: { tabId },
+            world:  'MAIN',
+            func:   () => {
+                try {
+                    const p = document.getElementById('movie_player');
+                    if (p && typeof p.playVideo === 'function') {
+                        const st = typeof p.getPlayerState === 'function' ? p.getPlayerState() : -1;
+                        if (st !== 1 && st !== 3) {
+                            const wasMuted = typeof p.isMuted === 'function' ? !!p.isMuted() : false;
+                            if (!wasMuted && typeof p.mute === 'function') p.mute();
+                            p.playVideo();
+                            return { nudged: true, wasMuted };
+                        }
+                    }
+                } catch (e) {}
+                return { nudged: false, wasMuted: false };
+            }
+        });
+        if (res && res[0] && res[0].result) nudgeState = res[0].result;
+    } catch (e) {}
+
+    try {
+        const deadline = Date.now() + 3800;
+        while (Date.now() < deadline) {
+            if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
+            const hit = getCachedSabrSession(tabId, videoId, sabrUrl, nudgeStartedAt);
+            if (hit) return hit;
+            await new Promise(r => setTimeout(r, 150));
+        }
+    } finally {
+        if (nudgeState.nudged) {
+            chrome.scripting.executeScript({
+                target: { tabId },
+                world:  'MAIN',
+                args:   [nudgeState.wasMuted],
+                func:   (prevMuted) => {
+                    try {
+                        const p = document.getElementById('movie_player');
+                        if (p) {
+                            if (typeof p.pauseVideo === 'function') p.pauseVideo();
+                            if (!prevMuted && typeof p.unMute === 'function') p.unMute();
+                        }
+                    } catch (e) {}
+                }
+            }).catch(() => {});
+        }
+    }
+
+    const finalHit = getCachedSabrSession(tabId, videoId, sabrUrl, 0);
+    if (finalHit) return finalHit;
+    const err = new Error('Play the YouTube video briefly (~1s) in Chrome so CzDM can capture its stream token, then retry.');
+    err.fatalNoRetry = true;
+    throw err;
+}
+
+async function pipeSabrTrackToDB(stream, storageId, streamObj, task, signal) {
+    const reader = stream.getReader();
+    let streamPos = 0;
+    let bytesInBuffer = 0;
+    let chunksArray = [];
+    let lastBroadcastTime = Date.now();
+
+    try {
+        while (true) {
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+            const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+            const len = chunk.byteLength;
+            if (len > 0) {
+                if (streamObj) streamObj.loaded += len;
+                task.loaded += len;
+                if (task.total > 0 && task.loaded > task.total) {
+                    task.total = task.loaded;
+                }
+                chunksArray.push(chunk);
+                bytesInBuffer += len;
+                await bwThrottle.check(len, signal);
+            }
+
+            if (Date.now() - lastBroadcastTime > 500) {
+                broadcast();
+                lastBroadcastTime = Date.now();
+            }
+
+            if (bytesInBuffer >= CHUNK_SIZE) {
+                await flushBufferToDB(storageId, chunksArray, bytesInBuffer, streamPos);
+                streamPos += bytesInBuffer;
+                chunksArray = [];
+                bytesInBuffer = 0;
+                throttledSave();
+            }
+        }
+
+        if (bytesInBuffer > 0) {
+            await flushBufferToDB(storageId, chunksArray, bytesInBuffer, streamPos);
+            streamPos += bytesInBuffer;
+            chunksArray = [];
+            bytesInBuffer = 0;
+        }
+        if (streamObj) {
+            streamObj.total = streamPos;
+            streamObj.complete = true;
+        }
+    } finally {
+        try {
+            const p = reader.cancel();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (e) {}
+    }
+}
+
+async function runSabrDownloadTask(task, masterController) {
+    if (typeof CzdmSabr === 'undefined' || !CzdmSabr.SabrStream) {
+        const err = new Error('SABR stream engine not loaded');
+        err.fatalNoRetry = true;
+        throw err;
+    }
+    const cfg = task.sabrConfig;
+    if (typeof CzdmYtCipher !== 'undefined' && CzdmYtCipher.isStreamUrlExpired(cfg.serverAbrStreamingUrl)) {
+        const err = new Error('YouTube stream URL expired — re-scan video to download');
+        err.fatalNoRetry = true;
+        throw err;
+    }
+
+    const session = await ensureSabrPoToken(cfg.tabId, cfg.videoId, cfg.serverAbrStreamingUrl, masterController.signal);
+    if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+    await cleanupDB(task.id);
+    task.loaded = 0;
+    task.prevLoaded = 0;
+    if (task.videoStream) { task.videoStream.loaded = 0; task.videoStream.total = 0; task.videoStream.complete = false; }
+    if (task.audioStream) { task.audioStream.loaded = 0; task.audioStream.total = 0; task.audioStream.complete = false; }
+
+    const sabrFormats = cfg.formats.map(f => CzdmSabr.buildSabrFormat(f));
+    const clientInfo = session.clientInfo
+        ? { ...session.clientInfo }
+        : { clientName: 1, clientVersion: cfg.clientVersion || '2.20261214.11.00', osName: 'Windows', osVersion: '10.0', hl: 'en_US' };
+
+    const sabr = new CzdmSabr.SabrStream({
+        videoId:                    cfg.videoId,
+        fetchFunction:              (input, init) => fetch(input, { ...init, credentials: 'omit' }),
+        serverAbrStreamingUrl:      cfg.serverAbrStreamingUrl,
+        videoPlaybackUstreamerConfig: cfg.ustreamerConfig,
+        formats:                    sabrFormats,
+        clientInfo,
+        poToken:                    session.poTokenB64
+    });
+
+    let fatalSabrError = null;
+    const onAbort = () => { sabr.abort().catch(() => {}); };
+    masterController.signal.addEventListener('abort', onAbort, { once: true });
+
+    sabr.on('streamProtectionStatusUpdate', (sps) => {
+        if (sps && sps.status === 3 && !fatalSabrError) {
+            fatalSabrError = new Error('YouTube stream protection rejected token — refresh YouTube tab, play briefly, and retry');
+            fatalSabrError.fatalNoRetry = true;
+            sabr.abort().catch(() => {});
+        }
+    });
+    sabr.on('error', (err) => {
+        if (!fatalSabrError) {
+            fatalSabrError = err instanceof Error ? err : new Error(String(err || 'SABR stream error'));
+        }
+    });
+
+    try {
+        const isMux = task.type === 'yt_muxed';
+        const trackMode = (CzdmSabr.EnabledTrackTypes && isMux)
+            ? CzdmSabr.EnabledTrackTypes.VIDEO_AND_AUDIO
+            : (CzdmSabr.EnabledTrackTypes ? CzdmSabr.EnabledTrackTypes.AUDIO_ONLY : 1);
+
+        const started = sabr.start(isMux
+            ? { videoFormat: cfg.videoItag, audioFormat: cfg.audioItag, enabledTrackTypes: trackMode }
+            : { audioFormat: cfg.audioItag, enabledTrackTypes: trackMode });
+
+        task.isConnecting = false;
+        saveState(true);
+        broadcast();
+
+        if (isMux) {
+            await Promise.all([
+                pipeSabrTrackToDB(started.videoStream, `${task.id}:v`, task.videoStream, task, masterController.signal),
+                pipeSabrTrackToDB(started.audioStream, `${task.id}:a`, task.audioStream, task, masterController.signal)
+            ]);
+            task.total = (task.videoStream?.total || 0) + (task.audioStream?.total || 0);
+        } else {
+            await pipeSabrTrackToDB(started.audioStream, task.id, null, task, masterController.signal);
+            task.total = task.loaded;
+        }
+        if (fatalSabrError) throw fatalSabrError;
+    } catch (err) {
+        if (fatalSabrError) throw fatalSabrError;
+        throw err;
+    } finally {
+        masterController.signal.removeEventListener('abort', onAbort);
+        sabr.abort().catch(() => {});
+    }
+}
+
 async function startDownload(task) {
     task.status       = 'running';
     task.isConnecting = true;
@@ -1592,6 +2035,13 @@ async function startDownload(task) {
     try {
         if (!db) await initDB();
         if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+        if (task.sabrConfig) {
+            await runSabrDownloadTask(task, masterController);
+            if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+            if (task.status === 'running') triggerAssembly(task);
+            return;
+        }
 
         const isYtMux = task.type === 'yt_muxed' && task.videoStream && task.audioStream;
         if (isYtMux) {
@@ -2114,6 +2564,9 @@ function handleAssemblyReport(msg) {
                 if (task.audioStream) {
                     task.audioStream.url = '';
                     task.audioStream.finalUrl = '';
+                }
+                if (task.sabrConfig) {
+                    task.sabrConfig = null;
                 }
                 saveState(true); broadcast(); processQueue();
                 addToHistory(task);
