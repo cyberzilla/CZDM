@@ -302,6 +302,7 @@
         const progressive = Array.isArray(probeData?.formats) ? probeData.formats : [];
         const duration = Number(probeData?.durationSeconds) || 0;
 
+        const SURROUND_AUDIO_ITAGS = new Set([256, 258, 327, 328, 380]);
         const audioTracks = [];
         for (const fmt of adaptive) {
             const mime = String(fmt.mimeType || '').toLowerCase();
@@ -312,6 +313,7 @@
             const codec = parseCodecFamily(mime);
             const bitrate = Number(fmt.bitrate) || 0;
             const size = estimateFormatBytes(fmt, duration);
+            const channels = Number(fmt.audioChannels) || 0;
             audioTracks.push({
                 fmt,
                 stream,
@@ -319,10 +321,18 @@
                 codec,
                 bitrate,
                 size,
+                isDefaultLang: !(fmt.audioTrack && fmt.audioTrack.audioIsDefault === false),
+                isSurround: channels > 2 || SURROUND_AUDIO_ITAGS.has(Number(fmt.itag)),
+                isStandardCodec: codec === 'AAC' || codec === 'Opus',
                 ext: container === 'webm' ? 'opus' : 'm4a'
             });
         }
-        audioTracks.sort((a, b) => b.bitrate - a.bitrate);
+        audioTracks.sort((a, b) => {
+            if (a.isDefaultLang !== b.isDefaultLang) return a.isDefaultLang ? -1 : 1;
+            if (a.isSurround !== b.isSurround) return a.isSurround ? 1 : -1;
+            if (a.isStandardCodec !== b.isStandardCodec) return a.isStandardCodec ? -1 : 1;
+            return b.bitrate - a.bitrate;
+        });
 
         const bestMp4Audio = audioTracks.find(a => a.container === 'mp4') || null;
         const bestWebmAudio = audioTracks.find(a => a.container === 'webm') || null;

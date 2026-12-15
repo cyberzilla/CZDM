@@ -1102,6 +1102,118 @@ async function getYouTubeCipherPair(playerJsUrl) {
     return extracted;
 }
 
+const YT_INNERTUBE_CLIENTS = [
+    {
+        clientName: 'IOS',
+        clientVersion: '20.10.4',
+        deviceMake: 'Apple',
+        deviceModel: 'iPhone16,2',
+        osName: 'iPhone',
+        osVersion: '18.3.2.22D82',
+        hl: 'en',
+        gl: 'US'
+    },
+    {
+        clientName: 'ANDROID',
+        clientVersion: '20.10.38',
+        androidSdkVersion: 35,
+        osName: 'Android',
+        osVersion: '15',
+        hl: 'en',
+        gl: 'US'
+    }
+];
+
+async function resolveInnertubeApiKey(videoId, existingKey) {
+    if (existingKey && typeof existingKey === 'string') return existingKey;
+    if (!videoId) return null;
+    try {
+        const resp = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`, {
+            credentials: 'omit'
+        });
+        if (!resp || !resp.ok) return null;
+        const html = await resp.text();
+        const match = html.match(/"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"/);
+        return match ? match[1] : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+async function fetchInnertubeFallbackStreams(probeData) {
+    const videoId = probeData && probeData.videoId;
+    if (!videoId || typeof CzdmYtCipher === 'undefined') return null;
+
+    const apiKey = await resolveInnertubeApiKey(videoId, probeData.innertubeApiKey);
+    if (!apiKey) return null;
+
+    const endpoint = `https://www.youtube.com/youtubei/v1/player?prettyPrint=false&key=${encodeURIComponent(apiKey)}`;
+    const cleanWebFormats = (probeData.formats || []).filter((f) => {
+        if (!f || !f.url) return !!(f && (f.signatureCipher || f.cipher));
+        try {
+            return !new URL(f.url).searchParams.get('n');
+        } catch (e) {
+            return true;
+        }
+    });
+
+    for (const client of YT_INNERTUBE_CLIENTS) {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+        try {
+            const fetchOpts = {
+                method:      'POST',
+                credentials: 'omit',
+                headers:     { 'Content-Type': 'application/json' },
+                body:        JSON.stringify({
+                    videoId,
+                    contentCheckOk: true,
+                    racyCheckOk:    true,
+                    context:        { client }
+                })
+            };
+            if (controller) fetchOpts.signal = controller.signal;
+
+            const resp = await fetch(endpoint, fetchOpts);
+            if (!resp || !resp.ok) continue;
+
+            const json = await resp.json();
+            const status = json && json.playabilityStatus && json.playabilityStatus.status;
+            if (status && status !== 'OK') continue;
+
+            const sd = json && json.streamingData;
+            if (!sd || !Array.isArray(sd.adaptiveFormats)) continue;
+
+            const candidateAdaptive = sd.adaptiveFormats.filter(f => f && (f.url || f.signatureCipher || f.cipher));
+            if (candidateAdaptive.length === 0) continue;
+
+            const candidateFormats = Array.isArray(sd.formats)
+                ? sd.formats.filter(f => f && (f.url || f.signatureCipher || f.cipher))
+                : [];
+            const details = (json && json.videoDetails) || {};
+
+            const finalProbe = {
+                ...probeData,
+                title:           (probeData.title && probeData.title !== 'YouTube Video')
+                    ? probeData.title
+                    : (details.title || probeData.title || 'YouTube Video'),
+                durationSeconds: Number(probeData.durationSeconds) || Number(details.lengthSeconds) || 0,
+                formats:         candidateFormats.length > 0 ? candidateFormats : cleanWebFormats,
+                adaptiveFormats: candidateAdaptive
+            };
+            const paired = CzdmYtCipher.pairYouTubeFormats(finalProbe);
+            if (paired.items && paired.items.some(i => i.kind === 'muxed')) {
+                return { probeData: finalProbe, paired };
+            }
+        } catch (e) {
+            // Try next Innertube client
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+    }
+    return null;
+}
+
 async function handleResolveYtStreams(msg, sendResponse) {
     if (typeof CzdmYtCipher === 'undefined') {
         sendResponse({ ok: false, error: 'YouTube cipher helper not loaded' });
@@ -1117,8 +1229,19 @@ async function handleResolveYtStreams(msg, sendResponse) {
         return;
     }
 
-    const paired = CzdmYtCipher.pairYouTubeFormats(probeData);
-    const items = paired.items || [];
+    let activeProbe = probeData;
+    let paired = CzdmYtCipher.pairYouTubeFormats(activeProbe);
+    let items = paired.items || [];
+
+    if (!items.some(i => i.kind === 'muxed') && activeProbe.videoId) {
+        const fallback = await fetchInnertubeFallbackStreams(activeProbe);
+        if (fallback) {
+            activeProbe = fallback.probeData;
+            paired = fallback.paired;
+            items = paired.items || [];
+        }
+    }
+
     if (items.length === 0) {
         sendResponse({ ok: false, error: 'No playable streams found in streamingData' });
         return;
@@ -1150,9 +1273,9 @@ async function handleResolveYtStreams(msg, sendResponse) {
     let warning = null;
     let cipherData = { sigCode: null, sigHelperName: null, nCode: null };
 
-    if (needsCipher && probeData.playerJsUrl) {
+    if (needsCipher && activeProbe.playerJsUrl) {
         try {
-            cipherData = await getYouTubeCipherPair(probeData.playerJsUrl);
+            cipherData = await getYouTubeCipherPair(activeProbe.playerJsUrl);
         } catch (e) {
             cipherData = { sigCode: null, sigHelperName: null, nCode: null };
         }
@@ -1182,7 +1305,7 @@ async function handleResolveYtStreams(msg, sendResponse) {
         }
     }
 
-    const cachedPot = getCachedPot(msg.tabId, probeData.videoId);
+    const cachedPot = getCachedPot(msg.tabId, activeProbe.videoId);
     let droppedCiphered = false;
     let unpatchedN = false;
 
@@ -1257,9 +1380,9 @@ async function handleResolveYtStreams(msg, sendResponse) {
 
     sendResponse({
         ok:              true,
-        videoId:         probeData.videoId,
-        title:           probeData.title || 'YouTube Video',
-        durationSeconds: probeData.durationSeconds || 0,
+        videoId:         activeProbe.videoId,
+        title:           activeProbe.title || 'YouTube Video',
+        durationSeconds: activeProbe.durationSeconds || 0,
         items:           resolvedItems,
         warning
     });
