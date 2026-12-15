@@ -65,18 +65,29 @@ async function processAssembly(taskId, filename) {
         if (keys.length === 0) throw new Error('Storage empty');
 
         let currentCrc32 = 0;
+        let expectedOffset = 0;
 
         for (const key of keys) {
-            const chunkData = await new Promise((resolve, reject) => {
+            const chunkOffset = key[1];
+            const record = await new Promise((resolve, reject) => {
                 const tx    = db.transaction(['chunks'], 'readonly');
                 const store = tx.objectStore('chunks');
                 const req   = store.get(key);
-                req.onsuccess = (e) => resolve(e.target.result.data);
+                req.onsuccess = (e) => resolve(e.target.result);
                 req.onerror   = (e) => reject(e.target.error);
             });
 
+            const chunkData = record?.data;
+            if (typeof chunkOffset !== 'number' || !chunkData) {
+                throw new Error(`Chunk data missing at offset ${expectedOffset}`);
+            }
+            if (chunkOffset !== expectedOffset) {
+                throw new Error(`Chunk integrity mismatch at offset ${expectedOffset} (got ${chunkOffset})`);
+            }
+
             currentCrc32 = calculateCRC32Chunk(chunkData, currentCrc32);
             await writable.write(chunkData);
+            expectedOffset += chunkData.byteLength;
         }
 
         await writable.close();
@@ -93,7 +104,7 @@ async function processAssembly(taskId, filename) {
             success:  true,
             blobUrl:  url,
             crc32:    finalCrc32Hex
-        });
+        }).catch(() => {});
 
     } catch (err) {
         // FIX(P2-BUG-06): Ensure writable is closed on error to prevent OPFS file locks
@@ -104,7 +115,7 @@ async function processAssembly(taskId, filename) {
         if (createdBlobUrl) {
             try { URL.revokeObjectURL(createdBlobUrl); } catch (e) {}
         }
-        chrome.runtime.sendMessage({ action: 'assembly_report', taskId, success: false, error: err.message });
+        chrome.runtime.sendMessage({ action: 'assembly_report', taskId, success: false, error: err.message }).catch(() => {});
     }
 }
 
@@ -129,7 +140,8 @@ async function cleanupOrphanedOPFS(activeIds) {
     } catch (e) {}
 }
 
-chrome.runtime.onMessage.addListener((msg) => {
+chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (sender.id !== chrome.runtime.id || sender.tab || !msg) return;
     if (msg.action === 'assemble_file') {
         processAssembly(msg.taskId, msg.filename);
 

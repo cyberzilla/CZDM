@@ -28,24 +28,38 @@ let activeControllers = new Map();
 let lastSaveTime      = 0;
 let broadcastInterval = null;
 let broadcastPending  = false;
-let assemblyQueue     = [];
-let isAssembling      = false;
+let assemblyQueue            = [];
+let isAssembling             = false;
+let activeAssemblyTaskId     = null;
+const cancelledAssemblyIds   = new Set();
+let offscreenCreatingPromise = null;
 
 const bwThrottle = {
-    bytes:  0,
-    window: Date.now(),
-    async check(amount) {
+    nextSlot: 0,
+    async check(amount, signal) {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
         const limit = (appSettings.bandwidthLimit || 0) * 1024;
-        if (!limit) return;
+        if (!limit || limit <= 0 || !amount || amount <= 0) return;
+
         const now = Date.now();
-        if (now - this.window >= 1000) { this.bytes = 0; this.window = now; }
-        this.bytes += amount;
-        if (this.bytes > limit) {
-            const wait = Math.max(0, 1000 - (Date.now() - this.window));
-            if (wait > 0) await new Promise(r => setTimeout(r, wait));
-            this.bytes  = 0;
-            this.window = Date.now();
-        }
+        const startAt = Math.max(now, this.nextSlot);
+        const durationMs = (amount / limit) * 1000;
+        this.nextSlot = Math.min(startAt + durationMs, now + 5000);
+
+        const delay = startAt - now;
+        if (delay <= 0) return;
+
+        await new Promise((resolve, reject) => {
+            const onAbort = () => {
+                clearTimeout(timer);
+                reject(new DOMException('Aborted', 'AbortError'));
+            };
+            const timer = setTimeout(() => {
+                signal?.removeEventListener('abort', onAbort);
+                resolve();
+            }, delay);
+            signal?.addEventListener('abort', onAbort, { once: true });
+        });
     }
 };
 
@@ -94,11 +108,30 @@ async function restoreState() {
                 t.status = 'paused';
                 resumedCount++;
             }
-            t.speed        = 0;
-            t.prevLoaded   = t.loaded;
-            t.isConnecting = false;
-            t.retryAfter   = 0;
-            t.threads      = (t.threadStates && t.threadStates.length > 0) ? t.threadStates : [];
+            t.useCredentials = false;
+            t.speed          = 0;
+            t.isConnecting   = false;
+            t.retryAfter     = 0;
+            delete t.blobUrl;
+            t.threads = Array.isArray(t.threadStates)
+                ? t.threadStates.map(th => {
+                    const committed = (typeof th.flushed === 'number')
+                        ? th.flushed
+                        : (typeof th.current === 'number' ? th.current : (th.start || 0));
+                    return {
+                        index:    th.index,
+                        start:    th.start || 0,
+                        end:      th.end || 0,
+                        current:  committed,
+                        flushed:  committed,
+                        complete: !!th.complete
+                    };
+                })
+                : [];
+            if (t.threads.length > 0) {
+                t.loaded = t.threads.reduce((sum, th) => sum + Math.max(0, th.flushed - th.start), 0);
+            }
+            t.prevLoaded   = t.loaded || 0;
             t.retryCount   = t.retryCount || 0;
             if (t.priority === undefined || t.priority === null) t.priority = 50;
         });
@@ -120,18 +153,38 @@ async function restoreState() {
     runGarbageCollector();
 }
 
+function sanitizeTaskForBroadcast(t) {
+    const { checkCompletion, handleError, blobUrl, ...dto } = t;
+    return dto;
+}
+
+function getBroadcastTasks() {
+    return Array.from(tasks.values()).map(sanitizeTaskForBroadcast);
+}
+
 function saveState(force = false) {
     const now = Date.now();
     if (!force && (now - lastSaveTime < SAVE_INTERVAL)) return;
     lastSaveTime = now;
     const serialized = Array.from(tasks.entries()).map(([id, t]) => {
-        const { speed, remainingTime, isConnecting, checkCompletion, handleError, ...cleanTask } = t;
-        cleanTask.threadStates = t.threads ? t.threads.map(th => ({
-            index: th.index, start: th.start, end: th.end,
-            current: th.current, complete: th.complete
-        })) : [];
+        const { speed, remainingTime, isConnecting, checkCompletion, handleError, threads, blobUrl, ...cleanTask } = t;
+        cleanTask.threadStates = Array.isArray(threads) ? threads.map(th => {
+            const committed = (typeof th.flushed === 'number') ? th.flushed : (th.current || 0);
+            return {
+                index:    th.index,
+                start:    th.start,
+                end:      th.end,
+                current:  committed,
+                flushed:  committed,
+                complete: !!th.complete
+            };
+        }) : [];
+        if (cleanTask.threadStates.length > 0) {
+            cleanTask.loaded = cleanTask.threadStates.reduce(
+                (sum, th) => sum + Math.max(0, th.flushed - th.start), 0
+            );
+        }
         const copy = JSON.parse(JSON.stringify(cleanTask));
-        delete copy.threads;
         return [id, copy];
     });
     chrome.storage.local.set({ tasks: serialized }, () => {
@@ -242,7 +295,7 @@ function broadcast() {
         updateBadge();
         chrome.runtime.sendMessage({
             action: 'update_list',
-            tasks: Array.from(tasks.values())
+            tasks: getBroadcastTasks()
         }).catch(() => {});
     }, 200);
 }
@@ -264,16 +317,48 @@ async function runGarbageCollector() {
     }
 }
 
+async function ensureOffscreenDocument(justification = 'Background Storage Processing') {
+    if (await chrome.offscreen.hasDocument()) return;
+    if (offscreenCreatingPromise) return offscreenCreatingPromise;
+    offscreenCreatingPromise = (async () => {
+        try {
+            if (!(await chrome.offscreen.hasDocument())) {
+                await chrome.offscreen.createDocument({
+                    url: 'offscreen.html',
+                    reasons: ['BLOBS'],
+                    justification
+                });
+            }
+        } finally {
+            offscreenCreatingPromise = null;
+        }
+    })();
+    return offscreenCreatingPromise;
+}
+
+async function cleanupOpfsAndBlob(taskId, blobUrl = null, justification = 'Cleanup OPFS Storage') {
+    try {
+        await ensureOffscreenDocument(justification);
+        if (blobUrl) {
+            await chrome.runtime.sendMessage({ action: 'revoke_blob_url', url: blobUrl }).catch(() => {});
+        }
+        if (taskId) {
+            await chrome.runtime.sendMessage({ action: 'cleanup_opfs', taskId }).catch(() => {});
+        }
+    } catch (e) {}
+}
+
+async function cleanupTaskStorage(taskId, blobUrl = null) {
+    await cleanupDB(taskId);
+    await cleanupOpfsAndBlob(taskId, blobUrl, 'Cleanup OPFS Storage');
+}
+
 async function cleanOrphanedOPFS() {
     // FIX(P3-BUG-01): Skip cleanup if assembly is in progress to prevent deleting active OPFS files
     if (isAssembling || assemblyQueue.length > 0) return;
     try {
-        if (!(await chrome.offscreen.hasDocument())) {
-            await chrome.offscreen.createDocument({
-                url: 'offscreen.html', reasons: ['BLOBS'], justification: 'Cleanup OPFS Storage'
-            });
-        }
-        chrome.runtime.sendMessage({
+        await ensureOffscreenDocument('Cleanup OPFS Storage');
+        await chrome.runtime.sendMessage({
             action: 'cleanup_orphaned_opfs', activeIds: Array.from(tasks.keys())
         }).catch(() => {});
     } catch (e) {}
@@ -305,50 +390,102 @@ function notifyUser(title, message, force = false) {
     } catch (e) {}
 }
 
+function isValidHttpUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    try {
+        const u = new URL(rawUrl.trim());
+        return u.protocol === 'http:' || u.protocol === 'https:';
+    } catch (e) {
+        return false;
+    }
+}
+
+function extractSafeFilenameFromUrl(rawUrl, fallback = 'download') {
+    if (!rawUrl || typeof rawUrl !== 'string') return fallback;
+    try {
+        const u = new URL(rawUrl.trim());
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return fallback;
+        const segments = u.pathname.split('/').filter(Boolean);
+        let name = segments.length > 0 ? segments[segments.length - 1] : '';
+        if (!name) return fallback;
+        try { name = decodeURIComponent(name); } catch (e) {}
+        name = name.replace(/^.*[\\/]/, '').trim();
+        if (!name || name === '.' || name === '..') return fallback;
+        return name;
+    } catch (e) {
+        return fallback;
+    }
+}
+
 function parseGoogleDriveLink(url) {
-    if (!url) return url;
-    const m = url.match(/drive\.google\.com\/.*\/d\/([a-zA-Z0-9_-]+)/);
-    if (m && m[1]) return `https://drive.google.com/uc?export=download&id=${m[1]}`;
+    if (!url || typeof url !== 'string') return url;
+    try {
+        const u = new URL(url.trim());
+        if (u.hostname !== 'drive.google.com') return url;
+        const m = u.pathname.match(/\/(?:file\/d|open|uc)\/([a-zA-Z0-9_-]+)/)
+            || u.pathname.match(/\/d\/([a-zA-Z0-9_-]+)/);
+        if (m && m[1]) return `https://drive.google.com/uc?export=download&id=${m[1]}`;
+    } catch (e) {}
     return url;
 }
 
 function parseContentDisposition(disp) {
-    if (!disp) return null;
-    const rfc5987 = disp.match(/filename\*\s*=\s*([^;]+)/i);
-    if (rfc5987) {
-        const parts = rfc5987[1].trim().split("''");
-        if (parts.length === 2) {
-            try { return decodeURIComponent(parts[1]); } catch (e) {}
-        }
+    if (!disp || typeof disp !== 'string') return null;
+    const rfc5987 = disp.match(/filename\*\s*=\s*["']?[^';\r\n]*'[^';\r\n]*'([^;\r\n"']+)/i);
+    if (rfc5987 && rfc5987[1]) {
+        let name = rfc5987[1].trim();
+        try { name = decodeURIComponent(name); } catch (e) {}
+        name = name.replace(/^.*[\\/]/, '').trim();
+        if (name) return name;
     }
     const simple = disp.match(/filename\s*=\s*["']?([^"';\r\n]+)["']?/i);
-    if (simple) {
+    if (simple && simple[1]) {
         let name = simple[1].trim();
         try { name = decodeURIComponent(name); } catch (e) {}
-        return name;
+        name = name.replace(/^.*[\\/]/, '').trim();
+        if (name) return name;
     }
     return null;
 }
 
 function parseContentRangeTotal(header) {
-    if (!header) return 0;
-    const total = header.split('/')[1];
-    return (total && total !== '*') ? parseInt(total) : 0;
+    if (!header || typeof header !== 'string') return 0;
+    const parts = header.split('/');
+    if (parts.length < 2) return 0;
+    const total = parts[1].trim();
+    if (!total || total === '*') return 0;
+    const n = parseInt(total, 10);
+    return Number.isFinite(n) && n > 0 ? n : 0;
 }
+
+const SENSITIVE_URL_KEYS = new Set([
+    'token', 'access_token', 'auth', 'key', 'apikey', 'api_key',
+    'secret', 'password', 'passwd', 'session', 'sid',
+    'x-amz-security-token', 'x-amz-credential', 'x-amz-signature',
+    'x-goog-signature', 'sig', 'signature', 'jwt',
+    'expires', 'awsaccesskeyid', 'policy', 'key-pair-id',
+    'sv', 'se', 'sr', 'sp', 'st', 'skoid', 'sktid', 'sksig',
+    'auth_token', 'bearer', 'refresh_token', 'client_secret',
+    'session_id', 'hmac', 'nonce', 'code', 'ticket',
+    'pass', 'pwd', 'authorization', 'private_key'
+]);
 
 function sanitizeUrlForHistory(url) {
     try {
         const u = new URL(url);
-        const sensitiveKeys = [
-            'token', 'access_token', 'auth', 'key', 'apikey', 'api_key',
-            'secret', 'password', 'passwd', 'session', 'sid',
-            'x-amz-security-token', 'x-amz-credential', 'x-amz-signature',
-            'x-goog-signature', 'sig', 'signature', 'jwt'
-        ];
+        u.username = '';
+        u.password = '';
         for (const [key] of [...u.searchParams]) {
-            if (sensitiveKeys.includes(key.toLowerCase())) {
+            if (SENSITIVE_URL_KEYS.has(key.toLowerCase())) {
                 u.searchParams.set(key, '[REDACTED]');
             }
+        }
+        if (u.hash && u.hash.length > 1) {
+            const fragLower = u.hash.slice(1).toLowerCase();
+            const fragTokens = fragLower.split(/[^a-z0-9_-]+/).filter(Boolean);
+            const hasSensitiveFrag = fragLower.includes('=')
+                || fragTokens.some(tok => SENSITIVE_URL_KEYS.has(tok));
+            if (hasSensitiveFrag) u.hash = '#[REDACTED]';
         }
         return u.toString();
     } catch (e) {
@@ -358,37 +495,87 @@ function sanitizeUrlForHistory(url) {
 
 // FIX(P3-BUG-03): Sanitize filename to remove characters illegal on Windows/macOS
 function sanitizeFilename(name) {
-    if (!name) return 'download';
-    return name.replace(/[<>:"\/\\|?*\x00-\x1f]/g, '_').replace(/_+/g, '_').trim() || 'download';
+    if (!name || typeof name !== 'string') return 'download';
+    let clean = name
+        .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+        .replace(/_+/g, '_')
+        .replace(/^[.\s]+|[.\s]+$/g, '');
+    if (!clean) return 'download';
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(clean)) {
+        clean = '_' + clean;
+    }
+    if (clean.length > 200) {
+        const lastDot = clean.lastIndexOf('.');
+        if (lastDot > 0) {
+            const ext = clean.slice(lastDot);
+            if (ext.length <= 32) {
+                const maxStem = 200 - ext.length;
+                let stem = clean.slice(0, maxStem).replace(/[.\s]+$/g, '');
+                if (!stem) stem = '_';
+                clean = stem + ext;
+            } else {
+                clean = clean.slice(0, 200).replace(/[.\s]+$/g, '');
+            }
+        } else {
+            clean = clean.slice(0, 200).replace(/[.\s]+$/g, '');
+        }
+    }
+    return clean || 'download';
 }
 
 const HISTORY_MAX = 200;
+let historyWriteChain = Promise.resolve();
+
+function enqueueHistoryWrite(entry) {
+    historyWriteChain = historyWriteChain.then(async () => {
+        try {
+            const res = await chrome.storage.local.get('downloadHistory');
+            const history = Array.isArray(res.downloadHistory) ? res.downloadHistory : [];
+            history.unshift(entry);
+            if (history.length > HISTORY_MAX) history.splice(HISTORY_MAX);
+            await chrome.storage.local.set({ downloadHistory: history });
+        } catch (e) {
+            console.error('CzDM: Failed to write downloadHistory:', e);
+        }
+    });
+    return historyWriteChain;
+}
 
 function addToHistory(task) {
-    chrome.storage.local.get('downloadHistory', (res) => {
-        const history = res.downloadHistory || [];
-        history.unshift({
-            id:         task.id,
-            filename:   task.filename,
-            url:        sanitizeUrlForHistory(task.url),
-            size:       task.total,
-            mime:       task.mime || '-',
-            status:     task.status,
-            serverHash: task.serverHash || '-',
-            localCrc32: task.localCrc32 || '-',
-            sha256:     task.sha256 || '-',
-            timestamp:  Date.now(),
-            duration:   task.downloadDuration || 0,
-            retryCount: task.retryCount || 0
-        });
-        if (history.length > HISTORY_MAX) history.splice(HISTORY_MAX);
-        chrome.storage.local.set({ downloadHistory: history });
+    return enqueueHistoryWrite({
+        id:         task.id,
+        filename:   task.filename,
+        url:        sanitizeUrlForHistory(task.url),
+        size:       task.total,
+        mime:       task.mime || '-',
+        status:     task.status,
+        serverHash: task.serverHash || '-',
+        localCrc32: task.localCrc32 || '-',
+        sha256:     task.sha256 || '-',
+        timestamp:  Date.now(),
+        duration:   task.downloadDuration || 0,
+        retryCount: task.retryCount || 0
     });
 }
 
+function clearHistorySerialized() {
+    let ok = true;
+    historyWriteChain = historyWriteChain.then(() => new Promise((resolve) => {
+        chrome.storage.local.set({ downloadHistory: [] }, () => {
+            if (chrome.runtime.lastError) {
+                ok = false;
+                console.error('CzDM: Failed to clear history:', chrome.runtime.lastError.message);
+            }
+            resolve();
+        });
+    }));
+    return historyWriteChain.then(() => ok);
+}
+
 // FIX(P2-BUG-02): Keepalive alarm is now managed dynamically by updateBadge()
-chrome.alarms.onAlarm.addListener((alarm) => {
+chrome.alarms.onAlarm.addListener(async (alarm) => {
     if (alarm.name !== 'czdm_keepalive') return;
+    await initPromise;
     const hasActive = Array.from(tasks.values())
         .some(t => t.status === 'running' || t.status === 'assembling');
     if (hasActive) chrome.runtime.getPlatformInfo();
@@ -396,22 +583,26 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     processQueue();
 });
 
-chrome.storage.onChanged.addListener((changes, ns) => {
+chrome.storage.onChanged.addListener(async (changes, ns) => {
     if (ns === 'local' && changes.settings) {
+        await initPromise;
         appSettings = Object.assign({}, appSettings, changes.settings.newValue);
+        bwThrottle.nextSlot = 0;
         processQueue();
     }
 });
 
-chrome.downloads.onCreated.addListener((item) => {
-    if (!appSettings.autoOverride) return;
+chrome.downloads.onCreated.addListener(async (item) => {
     if (item.byExtensionId === chrome.runtime.id) return;
-    if (!item.url || (!item.url.startsWith('http://') && !item.url.startsWith('https://'))) return;
+    if (!isValidHttpUrl(item.url)) return;
 
     // FIX: Cegah intercept "ghost downloads" atau restore otomatis dari Chrome
     if (item.state !== 'in_progress') return;
     const itemStartTime = new Date(item.startTime).getTime();
-    if (Date.now() - itemStartTime > 15000) return; // Abaikan jika download dimulai dari lebih 15 detik yang lalu
+    if (!Number.isFinite(itemStartTime) || (Date.now() - itemStartTime > 15000)) return; // Abaikan jika download dimulai dari lebih 15 detik yang lalu
+
+    await initPromise;
+    if (!appSettings.autoOverride) return;
 
     const interceptExts = appSettings.interceptExts.split(',')
         .map(e => e.trim().toLowerCase()).filter(Boolean);
@@ -439,11 +630,17 @@ chrome.downloads.onCreated.addListener((item) => {
     chrome.downloads.cancel(item.id, () => {
         chrome.downloads.erase({ id: item.id });
         if (appSettings.showPrompt) {
+            const rawSafeName = (item.filename && item.filename.trim())
+                ? item.filename.replace(/^.*[\\/]/, '').trim()
+                : '';
+            const safeName = (rawSafeName && rawSafeName !== '.' && rawSafeName !== '..')
+                ? rawSafeName
+                : extractSafeFilenameFromUrl(item.url, 'Unknown File');
             chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
                 if (tabs && tabs[0] && tabs[0].id) {
                     chrome.tabs.sendMessage(tabs[0].id, {
                         action: 'show_page_prompt',
-                        url: item.url, fileSize: item.fileSize, filename: item.filename
+                        filename: safeName, fileSize: item.fileSize
                     }, (res) => {
                         if (chrome.runtime.lastError || (res && res.download)) {
                             queueDownload(item.url, item.filename);
@@ -459,128 +656,161 @@ chrome.downloads.onCreated.addListener((item) => {
     });
 });
 
-chrome.downloads.onChanged.addListener((delta) => {
+chrome.downloads.onChanged.addListener(async (delta) => {
     if (!delta.state) return;
     const cur = delta.state.current;
     if (cur !== 'complete' && cur !== 'interrupted') return;
+    await initPromise;
     for (const [, t] of tasks.entries()) {
-        if (t.downloadId === delta.id && t.status === 'completed') {
+        if (t.downloadId === delta.id) {
+            const blobToRevoke = t.blobUrl || null;
+            t.blobUrl = null;
+            if (cur === 'interrupted' && t.status === 'completed') {
+                t.status = 'error';
+                saveState(true);
+                broadcast();
+            }
             setTimeout(() => {
-                chrome.runtime.sendMessage({ action: 'cleanup_opfs', taskId: t.id }).catch(() => {});
-            }, 5000);
+                cleanupTaskStorage(t.id, blobToRevoke);
+            }, 1000);
             break;
         }
     }
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-    chrome.contextMenus.create({
-        id: 'czdm-download', title: 'Download with CZDM',
-        contexts: ['link', 'image', 'video', 'audio']
+    chrome.contextMenus.removeAll(() => {
+        if (chrome.runtime.lastError) {
+            console.warn('CzDM: contextMenus.removeAll error:', chrome.runtime.lastError.message);
+        }
+        chrome.contextMenus.create({
+            id: 'czdm-download', title: 'Download with CZDM',
+            contexts: ['link', 'image', 'video', 'audio']
+        }, () => {
+            if (chrome.runtime.lastError) {
+                console.warn('CzDM: contextMenus.create error:', chrome.runtime.lastError.message);
+            }
+        });
     });
 });
 
-chrome.contextMenus.onClicked.addListener((info) => {
+chrome.contextMenus.onClicked.addListener(async (info) => {
     if (info.menuItemId === 'czdm-download') {
+        await initPromise;
         const url = info.linkUrl || info.srcUrl;
-        if (url) queueDownload(url);
+        if (url && isValidHttpUrl(url)) queueDownload(url);
     }
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id || sender.tab) return false;
+    if (!msg || typeof msg.action !== 'string') return false;
+
     switch (msg.action) {
 
         case 'add_task':
-            queueDownload(msg.url);
+            initPromise.then(() => queueDownload(msg.url));
             break;
 
         case 'add_batch_tasks':
-            (msg.urls || []).forEach(url => queueDownload(url));
+            initPromise.then(() => {
+                (Array.isArray(msg.urls) ? msg.urls : []).forEach(url => queueDownload(url));
+            });
             break;
 
         case 'get_tasks':
-            sendResponse(Array.from(tasks.values()));
-            break;
+            initPromise
+                .then(() => sendResponse(getBroadcastTasks()))
+                .catch(() => sendResponse([]));
+            return true;
 
         case 'open_file':
-            if (msg.downloadId) chrome.downloads.open(msg.downloadId);
+            initPromise.then(() => { if (msg.downloadId) chrome.downloads.open(msg.downloadId); });
             break;
 
         case 'open_folder':
-            if (msg.downloadId) chrome.downloads.show(msg.downloadId);
+            initPromise.then(() => { if (msg.downloadId) chrome.downloads.show(msg.downloadId); });
             break;
 
         case 'get_history':
-            chrome.storage.local.get('downloadHistory', (res) => {
-                sendResponse(res.downloadHistory || []);
-            });
+            initPromise
+                .then(() => historyWriteChain.catch(() => {}))
+                .then(() => chrome.storage.local.get('downloadHistory'))
+                .then((res) => sendResponse(res.downloadHistory || []))
+                .catch(() => sendResponse([]));
             return true;
 
         case 'clear_history':
-            chrome.storage.local.set({ downloadHistory: [] });
-            break;
-
-        case 'check_url':
-            handleCheckUrl(msg.url, sendResponse);
+            initPromise
+                .then(() => clearHistorySerialized())
+                .then((ok) => sendResponse({ ok }))
+                .catch(() => sendResponse({ ok: false }));
             return true;
 
-        case 'pause_task': {
-            const task = tasks.get(msg.id);
-            if (task && (task.status === 'running' || task.status === 'queued')) {
-                task.status       = 'paused';
-                task.isConnecting = false;
-                // FIX(P2-BUG-07): Clear retryAfter when pausing
-                task.retryAfter   = 0;
-                if (activeControllers.has(task.id)) {
-                    activeControllers.get(task.id).abort();
-                    activeControllers.delete(task.id);
-                }
-                saveState(true); broadcast(); processQueue();
-            }
-            break;
-        }
+        case 'check_url':
+            initPromise
+                .then(() => handleCheckUrl(msg.url, sendResponse))
+                .catch(() => sendResponse({ success: false }));
+            return true;
 
-        case 'resume_task': {
-            const task = tasks.get(msg.id);
-            if (task && (task.status === 'paused' || task.status === 'error')) {
-                if (activeControllers.has(task.id)) {
-                    activeControllers.get(task.id).abort();
-                    activeControllers.delete(task.id);
+        case 'pause_task':
+            initPromise.then(() => {
+                const task = tasks.get(msg.id);
+                if (task && (task.status === 'running' || task.status === 'queued')) {
+                    task.status       = 'paused';
+                    task.isConnecting = false;
+                    // FIX(P2-BUG-07): Clear retryAfter when pausing
+                    task.retryAfter   = 0;
+                    if (activeControllers.has(task.id)) {
+                        activeControllers.get(task.id).abort();
+                        activeControllers.delete(task.id);
+                    }
+                    saveState(true); broadcast(); processQueue();
                 }
-                task.status       = 'queued';
-                task.retryCount   = 0;
-                task.retryAfter   = 0;
-                task.prevLoaded   = task.loaded;
-                task.isConnecting = false;
-                saveState(true); broadcast(); processQueue();
-            }
+            });
             break;
-        }
+
+        case 'resume_task':
+            initPromise.then(() => {
+                const task = tasks.get(msg.id);
+                if (task && (task.status === 'paused' || task.status === 'error')) {
+                    if (activeControllers.has(task.id)) {
+                        activeControllers.get(task.id).abort();
+                        activeControllers.delete(task.id);
+                    }
+                    task.status       = 'queued';
+                    task.retryCount   = 0;
+                    task.retryAfter   = 0;
+                    task.prevLoaded   = task.loaded;
+                    task.isConnecting = false;
+                    saveState(true); broadcast(); processQueue();
+                }
+            });
+            break;
 
         case 'cancel_task':
-            cancelTask(msg.id);
+            initPromise.then(() => cancelTask(msg.id));
             break;
 
         case 'clear_tasks':
-            tasks.forEach((task, id) => {
-                if (task.status === 'completed' || task.status === 'error') {
-                    cleanupDB(id);
-                    tasks.delete(id);
-                }
+            initPromise.then(() => {
+                tasks.forEach((task, id) => {
+                    if (task.status === 'completed' || task.status === 'error') {
+                        const blobToRevoke = task.blobUrl || null;
+                        tasks.delete(id);
+                        cleanupTaskStorage(id, blobToRevoke);
+                    }
+                });
+                saveState(true); broadcast(); updateBadge();
             });
-            saveState(true); broadcast(); updateBadge();
             break;
 
         case 'move_priority':
-            movePriority(msg.id, msg.direction);
+            initPromise.then(() => movePriority(msg.id, msg.direction));
             break;
 
         case 'assembly_report':
-            handleAssemblyReport(msg);
-            break;
-
-        case 'revoke_blob':
-            chrome.runtime.sendMessage({ action: 'revoke_blob_url', url: msg.url }).catch(() => {});
+            initPromise.then(() => handleAssemblyReport(msg));
             break;
     }
     return false;
@@ -594,14 +824,18 @@ function processQueue() {
         .filter(t => t.status === 'queued' && (!t.retryAfter || t.retryAfter <= now))
         .sort((a, b) => (a.priority || 0) - (b.priority || 0));
     for (const task of queued) {
-        startDownload(task);
         if (getRunningCount() >= appSettings.maxConcurrent) break;
+        task.status       = 'running';
+        task.isConnecting = true;
+        startDownload(task);
     }
     updateBadge();
 }
 
 async function queueDownload(rawUrl, providedFilename = '') {
-    const url = parseGoogleDriveLink(rawUrl);
+    if (!isValidHttpUrl(rawUrl)) return;
+    const url = parseGoogleDriveLink(rawUrl.trim());
+    if (!isValidHttpUrl(url)) return;
 
     // FIX: Cegah duplikasi task jika file dengan URL yang sama sedang aktif (termasuk dipause)
     let isDuplicate = false;
@@ -616,10 +850,15 @@ async function queueDownload(rawUrl, providedFilename = '') {
     const id  = crypto.randomUUID();
 
     let initialName = 'Pending...';
-    if (providedFilename && typeof providedFilename === 'string' && providedFilename.trim()) {
-        initialName = providedFilename.replace(/^.*[\\/]/, '');
-    } else if (url.includes('drive.google.com')) {
-        initialName = 'Google Drive File';
+    const trimmedProvided = (providedFilename && typeof providedFilename === 'string')
+        ? providedFilename.replace(/^.*[\\/]/, '').trim()
+        : '';
+    if (trimmedProvided && trimmedProvided !== '.' && trimmedProvided !== '..') {
+        initialName = trimmedProvided;
+    } else {
+        try {
+            if (new URL(url).hostname === 'drive.google.com') initialName = 'Google Drive File';
+        } catch (e) {}
     }
 
     const priority = getNextPriority();
@@ -654,10 +893,13 @@ async function queueDownload(rawUrl, providedFilename = '') {
     processQueue();
 
     if (appSettings.showPageNotification) {
+        const displayName = (initialName === 'Pending...')
+            ? extractSafeFilenameFromUrl(url, 'Pending...')
+            : initialName;
         chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
             if (tabs && tabs[0] && tabs[0].id) {
                 chrome.tabs.sendMessage(tabs[0].id, {
-                    action: 'show_page_notification', url, filename: initialName
+                    action: 'show_page_notification', filename: displayName
                 }).catch(() => {});
             }
         });
@@ -665,71 +907,99 @@ async function queueDownload(rawUrl, providedFilename = '') {
 }
 
 async function handleCheckUrl(rawUrl, sendResponse) {
-    const url        = parseGoogleDriveLink(rawUrl);
+    if (!isValidHttpUrl(rawUrl)) {
+        sendResponse({ success: false, error: 'Unsupported URL scheme' });
+        return;
+    }
+    const url = parseGoogleDriveLink(rawUrl.trim());
+    if (!isValidHttpUrl(url)) {
+        sendResponse({ success: false, error: 'Unsupported URL scheme' });
+        return;
+    }
     const controller = new AbortController();
     const timeoutId  = setTimeout(() => controller.abort(), 15000);
     try {
         let resp = await fetch(url, { method: 'HEAD', signal: controller.signal });
-        if (!resp.ok) resp = await fetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' }, signal: controller.signal });
+        if (!resp.ok) {
+            try { resp.body?.cancel(); } catch (e) {}
+            resp = await fetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' }, signal: controller.signal });
+        }
         // SECURITY: Removed auto-credential retry to prevent cookie leakage to arbitrary servers
         clearTimeout(timeoutId);
-        if (!resp.ok && resp.status !== 206 && resp.status !== 200) throw new Error(`HTTP ${resp.status}`);
+        if (!resp.ok && resp.status !== 206 && resp.status !== 200) {
+            try { resp.body?.cancel(); } catch (e) {}
+            throw new Error(`HTTP ${resp.status}`);
+        }
 
         let size = 0;
         const cr = resp.headers.get('content-range');
         if (cr) size = parseContentRangeTotal(cr);
-        else    size = parseInt(resp.headers.get('content-length') || '0');
+        else {
+            const parsedCl = parseInt(resp.headers.get('content-length') || '0', 10);
+            size = Number.isFinite(parsedCl) && parsedCl > 0 ? parsedCl : 0;
+        }
 
         let name = parseContentDisposition(resp.headers.get('content-disposition'));
         if (!name) {
-            name = url.split('/').pop().split('?')[0];
-            try { name = decodeURIComponent(name); } catch (e) {}
+            name = extractSafeFilenameFromUrl(resp.url || url, 'unknown');
         }
 
         const etag   = (resp.headers.get('etag') || '-').replace(/['"]/g, '');
         const sha256 = resp.headers.get('x-checksum-sha256')
             || resp.headers.get('x-amz-checksum-sha256') || '-';
+        const mime   = resp.headers.get('content-type') || 'unknown';
+        try { resp.body?.cancel(); } catch (e) {}
 
         sendResponse({
             success: true, size, filename: name || 'unknown',
-            mime: resp.headers.get('content-type') || 'unknown',
+            mime,
             checksum: etag, sha256
         });
         controller.abort();
     } catch (err) {
         clearTimeout(timeoutId);
+        controller.abort();
         sendResponse({ success: false });
     }
 }
 
 async function startDownload(task) {
-    if (!db) await initDB();
     task.status       = 'running';
     task.isConnecting = true;
-    saveState(true);
-    broadcast();
 
     const masterController = new AbortController();
     activeControllers.set(task.id, masterController);
 
+    saveState(true);
+    broadcast();
+
     try {
+        if (!db) await initDB();
+        if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
         let response = await fetch(task.url, {
             method: 'GET', headers: { Range: 'bytes=0-0' }, signal: masterController.signal
         });
 
         // SECURITY: Tidak auto-retry dengan credentials untuk mencegah cookie leakage
         if (response.status === 401 || response.status === 403) {
+            try { response.body?.cancel(); } catch (e) {}
             throw new Error(`Access Denied (HTTP ${response.status}). Server requires authentication.`);
         } else if (!response.ok && response.status !== 206) {
+            try { response.body?.cancel(); } catch (e) {}
             throw new Error(`HTTP Error ${response.status}`);
         }
 
         task.isConnecting = false;
 
+        const previousTotal = task.total || 0;
+        const previousHash  = task.serverHash || '-';
+
         task.finalUrl    = response.url;
         const cr         = response.headers.get('content-range');
         const cl         = response.headers.get('content-length');
-        task.total       = cr ? parseContentRangeTotal(cr) : (cl ? parseInt(cl) : 0);
+        const parsedCl   = cl ? parseInt(cl, 10) : 0;
+        task.total       = cr ? parseContentRangeTotal(cr) : (Number.isFinite(parsedCl) && parsedCl > 0 ? parsedCl : 0);
         task.isResumable = (response.status === 206)
             || (response.headers.get('accept-ranges') === 'bytes') || !!cr;
         task.serverHash  = (response.headers.get('etag') || '-').replace(/['"]/g, '');
@@ -738,12 +1008,24 @@ async function startDownload(task) {
         task.mime        = response.headers.get('content-type') || 'unknown';
 
         const dispName = parseContentDisposition(response.headers.get('content-disposition'));
-        if (dispName) {
-            task.filename = dispName;
+        try { response.body?.cancel(); } catch (e) {}
+
+        const cleanDisp = dispName ? dispName.replace(/^.*[\\/]/, '').trim() : '';
+        if (cleanDisp && cleanDisp !== '.' && cleanDisp !== '..') {
+            task.filename = sanitizeFilename(cleanDisp);
         } else if (!task.filename || task.filename === 'Pending...' || task.filename === 'Google Drive File') {
-            let fn = task.finalUrl.split('/').pop().split('?')[0];
-            try { fn = decodeURIComponent(fn); } catch (e) {}
-            task.filename = fn || `file-${task.id}.bin`;
+            task.filename = extractSafeFilenameFromUrl(task.finalUrl || task.url, `file-${task.id}.bin`);
+        }
+
+        if (task.threads.length > 0 && (
+            (previousTotal > 0 && task.total > 0 && previousTotal !== task.total)
+            || (previousHash !== '-' && task.serverHash !== '-' && previousHash !== task.serverHash)
+            || (!task.isResumable && task.threads.length > 1)
+        )) {
+            await cleanupDB(task.id);
+            task.threads    = [];
+            task.loaded     = 0;
+            task.prevLoaded = 0;
         }
 
         if (task.threads.length === 0) {
@@ -765,23 +1047,52 @@ async function startDownload(task) {
                 const end   = (i === optimalThreads - 1)
                     ? (task.total > 0 ? task.total - 1 : 0)
                     : (start + partSize - 1);
-                task.threads.push({ index: i, start, end, current: start, complete: false });
+                task.threads.push({ index: i, start, end, current: start, flushed: start, complete: false });
             }
         } else if (!task.isResumable && task.threads.length <= 1) {
-            task.threads = [{ index: 0, start: 0, end: task.total > 0 ? task.total - 1 : 0, current: 0, complete: false }];
+            await cleanupDB(task.id);
+            task.loaded     = 0;
+            task.prevLoaded = 0;
+            task.threads    = [{
+                index: 0, start: 0, end: task.total > 0 ? task.total - 1 : 0,
+                current: 0, flushed: 0, complete: false
+            }];
         } else if (task.threads.length > 1) {
             task.isResumable = true;
         }
+
+        if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
         saveState(true);
         broadcast();
 
         await new Promise((resolve, reject) => {
+            const onAbort = () => {
+                task.checkCompletion = null;
+                task.handleError = null;
+                reject(new DOMException('Aborted', 'AbortError'));
+            };
+            if (masterController.signal.aborted) {
+                onAbort();
+                return;
+            }
+            masterController.signal.addEventListener('abort', onAbort, { once: true });
+
             task.checkCompletion = () => {
                 if (masterController.signal.aborted) return;
-                if (task.threads.every(t => t.complete)) resolve();
+                if (task.threads.every(t => t.complete)) {
+                    masterController.signal.removeEventListener('abort', onAbort);
+                    task.checkCompletion = null;
+                    task.handleError = null;
+                    resolve();
+                }
             };
-            task.handleError = (e) => reject(e);
+            task.handleError = (e) => {
+                masterController.signal.removeEventListener('abort', onAbort);
+                task.checkCompletion = null;
+                task.handleError = null;
+                reject(e);
+            };
 
             const pending = task.threads.filter(t => !t.complete);
             if (pending.length === 0) {
@@ -789,7 +1100,7 @@ async function startDownload(task) {
             } else {
                 pending.forEach(t => {
                     downloadThread(task, t, masterController.signal).catch(e => {
-                        if (e.name !== 'AbortError') task.handleError(e);
+                        if (e.name !== 'AbortError') task.handleError?.(e);
                     });
                 });
             }
@@ -800,10 +1111,12 @@ async function startDownload(task) {
 
     } catch (e) {
         task.isConnecting = false;
+        task.checkCompletion = null;
+        task.handleError = null;
         const isAbort = e.name === 'AbortError';
         if (!isAbort) {
             masterController.abort();
-            const maxRetries = appSettings.maxRetries || 3;
+            const maxRetries = appSettings.maxRetries ?? 3;
             if (task.retryCount < maxRetries) {
                 task.retryCount++;
                 const delay = Math.pow(2, task.retryCount) * 1000;
@@ -824,7 +1137,7 @@ async function startDownload(task) {
             task.status = 'error';
             // FIX(P2-BUG-08): Extract filename from URL if task failed before headers
             if (task.filename === 'Pending...' || task.filename === 'Google Drive File') {
-                try { task.filename = decodeURIComponent(task.url.split('/').pop().split('?')[0]) || task.filename; } catch (e) {}
+                task.filename = extractSafeFilenameFromUrl(task.url, task.filename);
             }
             addToHistory(task);
         }
@@ -838,11 +1151,13 @@ async function startDownload(task) {
 
 async function downloadThread(task, threadInfo, signal) {
     const downloadUrl = task.finalUrl || task.url;
-    let offset    = threadInfo.current;
+    let offset = (typeof threadInfo.flushed === 'number') ? threadInfo.flushed : threadInfo.current;
+    threadInfo.current = offset;
+    threadInfo.flushed = offset;
     let streamPos = offset;
 
     if (!task.isResumable && offset > 0) {
-        offset = streamPos = threadInfo.current = 0;
+        offset = streamPos = threadInfo.current = threadInfo.flushed = 0;
         if (task.threads.length === 1) task.loaded = 0;
         await cleanupDB(task.id);
     }
@@ -853,29 +1168,33 @@ async function downloadThread(task, threadInfo, signal) {
         headers['Range'] = `bytes=${offset}-${endRange}`;
     }
     const options = { headers, signal };
-    if (task.useCredentials) options.credentials = 'include';
 
     let bytesInBuffer = 0;
+    let chunksArray   = [];
 
     try {
         const resp = await fetch(downloadUrl, options);
-        if (!resp.ok && resp.status !== 206 && resp.status !== 200) throw new Error(`HTTP ${resp.status}`);
+        if (!resp.ok && resp.status !== 206 && resp.status !== 200) {
+            try { resp.body?.cancel(); } catch (e) {}
+            throw new Error(`HTTP ${resp.status}`);
+        }
 
         if (offset > 0 && resp.status === 200) {
             if (task.threads.length > 1) {
+                try { resp.body?.cancel(); } catch (e) {}
                 throw new Error('Server no longer supports multi-threading. Please restart download.');
             }
             // FIX(BUG-04): Recompute task.loaded from thread states to prevent underflow
-            offset = streamPos = threadInfo.current = threadInfo.start;
+            offset = streamPos = threadInfo.current = threadInfo.flushed = threadInfo.start;
             task.loaded = task.threads.reduce((sum, t) => sum + Math.max(0, t.current - t.start), 0);
             await cleanupDB(task.id);
         }
 
         const reader          = resp.body.getReader();
-        let chunksArray       = [];
         let lastBroadcastTime = Date.now();
 
         while (true) {
+            if (signal.aborted) break;
             const { done, value } = await reader.read();
             if (done || signal.aborted) break;
 
@@ -895,7 +1214,7 @@ async function downloadThread(task, threadInfo, signal) {
                 task.loaded        += len;
                 chunksArray.push(chunk);
                 bytesInBuffer      += len;
-                await bwThrottle.check(len);
+                await bwThrottle.check(len, signal);
             }
 
             if (Date.now() - lastBroadcastTime > 500) {
@@ -905,32 +1224,53 @@ async function downloadThread(task, threadInfo, signal) {
 
             if (bytesInBuffer >= CHUNK_SIZE) {
                 await flushBufferToDB(task.id, chunksArray, bytesInBuffer, streamPos);
-                streamPos    += bytesInBuffer;
-                chunksArray   = [];
-                bytesInBuffer = 0;
+                streamPos         += bytesInBuffer;
+                threadInfo.flushed = streamPos;
+                chunksArray        = [];
+                bytesInBuffer      = 0;
                 throttledSave();
             }
 
             if (isDynamicEnd) { try { reader.cancel(); } catch (e) {} break; }
         }
 
+        if (signal.aborted) {
+            chunksArray        = [];
+            bytesInBuffer      = 0;
+            threadInfo.current = threadInfo.flushed;
+            task.loaded        = task.threads.reduce((sum, t) => sum + Math.max(0, t.current - t.start), 0);
+            throw new DOMException('Aborted', 'AbortError');
+        }
+
         if (bytesInBuffer > 0) {
             await flushBufferToDB(task.id, chunksArray, bytesInBuffer, streamPos);
+            streamPos         += bytesInBuffer;
+            threadInfo.flushed = streamPos;
+            chunksArray        = [];
+            bytesInBuffer      = 0;
         }
 
-        if (!signal.aborted) {
-            threadInfo.complete = true;
-            saveState(false);
-            spawnNewThreadIfNeeded(task, signal);
-            if (task.checkCompletion) task.checkCompletion();
+        if (task.isResumable && task.total > 0 && threadInfo.end >= threadInfo.start
+            && threadInfo.flushed < threadInfo.end + 1) {
+            throw new Error('Unexpected EOF: range incomplete');
         }
+        if (!task.isResumable && task.total > 0 && threadInfo.flushed < task.total) {
+            throw new Error('Unexpected EOF: stream truncated');
+        }
+        if (!task.isResumable && task.total === 0) {
+            task.total = threadInfo.flushed;
+        }
+
+        threadInfo.complete = true;
+        saveState(false);
+        spawnNewThreadIfNeeded(task, signal);
+        task.checkCompletion?.();
 
     } catch (e) {
-        if (bytesInBuffer > 0) {
-            threadInfo.current -= bytesInBuffer;
-        }
+        threadInfo.current = threadInfo.flushed;
         // FIX: Recompute task.loaded from thread state to prevent underflow/corruption
         task.loaded = task.threads.reduce((sum, t) => sum + Math.max(0, t.current - t.start), 0);
+        if (e.name === 'AbortError') broadcast();
         throw e;
     }
 }
@@ -958,7 +1298,7 @@ function spawnNewThreadIfNeeded(task, signal) {
         const mid    = targetThread.current + Math.floor(largestRemaining / 2);
         const oldEnd = targetThread.end;
         targetThread.end = mid - 1;
-        const newThread  = { index: task.threads.length, start: mid, end: oldEnd, current: mid, complete: false };
+        const newThread  = { index: task.threads.length, start: mid, end: oldEnd, current: mid, flushed: mid, complete: false };
         task.threads.push(newThread);
         task.threads.sort((a, b) => a.start - b.start);
         saveState(true);
@@ -978,10 +1318,16 @@ async function flushBufferToDB(taskId, chunksArray, totalSize, offsetKey) {
 
 function saveChunk(taskId, offset, data) {
     return new Promise((resolve, reject) => {
-        const tx = db.transaction(['chunks'], 'readwrite');
-        tx.objectStore('chunks').put({ taskId, offset, data });
-        tx.oncomplete = resolve;
-        tx.onerror    = (e) => reject(e);
+        if (!db) return reject(new Error('Database not initialized'));
+        try {
+            const tx = db.transaction(['chunks'], 'readwrite');
+            tx.objectStore('chunks').put({ taskId, offset, data });
+            tx.oncomplete = () => resolve();
+            tx.onerror    = (e) => reject(tx.error || e);
+            tx.onabort    = (e) => reject(tx.error || e || new Error('Transaction aborted'));
+        } catch (e) {
+            reject(e);
+        }
     });
 }
 
@@ -992,8 +1338,13 @@ function cleanupDB(taskId) {
             const tx    = db.transaction(['chunks'], 'readwrite');
             const store = tx.objectStore('chunks');
             const range = IDBKeyRange.bound([taskId, 0], [taskId, Infinity]);
-            store.delete(range).onsuccess = resolve;
-        } catch (e) { resolve(); }
+            tx.oncomplete = () => resolve();
+            tx.onerror    = () => resolve();
+            tx.onabort    = () => resolve();
+            store.delete(range);
+        } catch (e) {
+            resolve();
+        }
     });
 }
 
@@ -1002,20 +1353,17 @@ function cancelTask(id) {
         activeControllers.get(id).abort();
         activeControllers.delete(id);
     }
+    const existing = tasks.get(id);
+    const blobToRevoke = existing?.blobUrl || null;
+    assemblyQueue = assemblyQueue.filter(qId => qId !== id);
+
     if (tasks.has(id)) {
         tasks.delete(id);
-        cleanupDB(id);
-        // FIX: Ensure offscreen document exists before sending cleanup message
-        (async () => {
-            try {
-                if (!(await chrome.offscreen.hasDocument())) {
-                    await chrome.offscreen.createDocument({
-                        url: 'offscreen.html', reasons: ['BLOBS'], justification: 'Cleanup OPFS Storage'
-                    });
-                }
-                chrome.runtime.sendMessage({ action: 'cleanup_opfs', taskId: id }).catch(() => {});
-            } catch (e) {}
-        })();
+        if (activeAssemblyTaskId === id) {
+            cancelledAssemblyIds.add(id);
+        } else {
+            cleanupTaskStorage(id, blobToRevoke);
+        }
         saveState(true);
         broadcast();
         processQueue();
@@ -1026,6 +1374,7 @@ function cancelTask(id) {
 // Multiple concurrent triggerAssembly() calls would race on chrome.offscreen.hasDocument()
 // and one createDocument() would fail since MV3 allows only one offscreen document.
 function triggerAssembly(task) {
+    if (assemblyQueue.includes(task.id) || activeAssemblyTaskId === task.id) return;
     task.status = 'assembling';
     saveState(true);
     broadcast();
@@ -1038,26 +1387,34 @@ async function processAssemblyQueue() {
     isAssembling = true;
     const taskId = assemblyQueue[0];
     const task = tasks.get(taskId);
-    if (!task) {
+    if (!task || cancelledAssemblyIds.has(taskId)) {
+        cancelledAssemblyIds.delete(taskId);
         assemblyQueue.shift();
         isAssembling = false;
         processAssemblyQueue();
         return;
     }
+    activeAssemblyTaskId = task.id;
     try {
-        if (!(await chrome.offscreen.hasDocument())) {
-            await chrome.offscreen.createDocument({
-                url: 'offscreen.html', reasons: ['BLOBS'], justification: 'Assembly large file'
-            });
-        }
-        chrome.runtime.sendMessage({ action: 'assemble_file', taskId: task.id, filename: task.filename });
+        await ensureOffscreenDocument('Assembly large file');
+        await chrome.runtime.sendMessage({
+            action: 'assemble_file',
+            taskId: task.id,
+            filename: task.filename
+        });
     } catch (e) {
-        assemblyQueue.shift();
+        assemblyQueue = assemblyQueue.filter(id => id !== task.id);
+        if (activeAssemblyTaskId === task.id) activeAssemblyTaskId = null;
         isAssembling = false;
-        task.status = 'error';
-        addToHistory(task);
-        saveState(true); broadcast(); processQueue();
-        notifyUser('CzDM - Assembly Failed', task.filename);
+        if (cancelledAssemblyIds.has(task.id)) {
+            cancelledAssemblyIds.delete(task.id);
+            cleanupTaskStorage(task.id);
+        } else if (tasks.has(task.id)) {
+            task.status = 'error';
+            addToHistory(task);
+            saveState(true); broadcast(); processQueue();
+            notifyUser('CzDM - Assembly Failed', task.filename);
+        }
         processAssemblyQueue();
     }
 }
@@ -1065,42 +1422,53 @@ async function processAssemblyQueue() {
 function handleAssemblyReport(msg) {
     // FIX(BUG-03): Dequeue completed assembly and unlock for next
     assemblyQueue = assemblyQueue.filter(id => id !== msg.taskId);
+    if (activeAssemblyTaskId === msg.taskId) activeAssemblyTaskId = null;
     isAssembling = false;
+
+    if (cancelledAssemblyIds.has(msg.taskId)) {
+        cancelledAssemblyIds.delete(msg.taskId);
+        cleanupTaskStorage(msg.taskId, msg.blobUrl || null);
+        processAssemblyQueue();
+        return;
+    }
 
     const task = tasks.get(msg.taskId);
     if (!task) {
+        cleanupTaskStorage(msg.taskId, msg.blobUrl || null);
         processAssemblyQueue();
         return;
     }
 
     if (msg.success && msg.blobUrl) {
         task.localCrc32 = msg.crc32 || '-';
+        task.blobUrl    = msg.blobUrl;
         chrome.downloads.download({
             url: msg.blobUrl, filename: sanitizeFilename(task.filename),
             saveAs: appSettings.downloadLocation === 'custom'
         }, (downloadId) => {
-            const hasError  = !!chrome.runtime.lastError;
-            task.status     = hasError ? 'error' : 'completed';
-            if (downloadId) task.downloadId = downloadId;
-            saveState(true); broadcast(); processQueue();
-            addToHistory(task);
-            if (!hasError) {
-                cleanupDB(msg.taskId);
-                notifyUser('CzDM - Download Complete', task.filename);
-                setTimeout(() => {
-                    chrome.runtime.sendMessage({ action: 'cleanup_opfs', taskId: msg.taskId }).catch(() => {});
-                }, 8000);
-            } else {
+            const hasError = !!chrome.runtime.lastError || !downloadId;
+            if (hasError) {
+                task.status  = 'error';
+                task.blobUrl = null;
+                saveState(true); broadcast(); processQueue();
+                addToHistory(task);
+                cleanupOpfsAndBlob(msg.taskId, msg.blobUrl, 'Cleanup failed download storage');
                 notifyUser('CzDM - Save Failed', task.filename);
+            } else {
+                task.downloadId = downloadId;
+                task.status     = 'completed';
+                task.finalUrl   = '';
+                task.url        = sanitizeUrlForHistory(task.url);
+                saveState(true); broadcast(); processQueue();
+                addToHistory(task);
+                notifyUser('CzDM - Download Complete', task.filename);
             }
-            setTimeout(() => {
-                chrome.runtime.sendMessage({ action: 'revoke_blob_url', url: msg.blobUrl }).catch(() => {});
-            }, 10000);
         });
     } else {
         task.status = 'error';
         addToHistory(task);
         saveState(true); broadcast(); processQueue();
+        cleanupOpfsAndBlob(msg.taskId, msg.blobUrl || null, 'Cleanup failed assembly storage');
         notifyUser('CzDM - Assembly Failed', task.filename);
     }
 
@@ -1108,7 +1476,12 @@ function handleAssemblyReport(msg) {
     processAssemblyQueue();
 }
 
-initDB().then(() => {
-    restoreState();
-    cleanOrphanedOPFS();
-});
+const initPromise = (async () => {
+    try {
+        await initDB();
+    } catch (e) {
+        console.error('CzDM: initDB failed:', e);
+    }
+    await restoreState();
+    await cleanOrphanedOPFS();
+})();

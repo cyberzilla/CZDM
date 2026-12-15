@@ -108,6 +108,8 @@ const histStatSize     = document.getElementById('histStatSize');
 let addUrlTimeout       = null;
 let settingsSaveTimeout = null;
 let isBatchMode         = false;
+let checkUrlSeq         = 0;
+let scanGeneration      = 0;
 
 document.addEventListener('contextmenu', (e) => {
     if (e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA') e.preventDefault();
@@ -213,9 +215,14 @@ function saveSettings() {
     chrome.storage.local.set({ settings: ns }, () => showToast('Settings Saved'));
 }
 
-[sTheme, sDownloadLocation, sAutoOverride, sMinSize, sMaxConcurrent, sMaxThreads,
+[sTheme, sDownloadLocation, sAutoOverride, sInterceptExts, sMinSize, sMaxConcurrent, sMaxThreads,
     sNotifications, sShowPrompt, sShowNotification, sBandwidthLimit, sMaxRetries]
-    .forEach(el => { if (el) el.addEventListener('change', saveSettings); });
+    .forEach(el => {
+        if (el) el.addEventListener('change', () => {
+            clearTimeout(settingsSaveTimeout);
+            saveSettings();
+        });
+    });
 
 if (sInterceptExts) {
     sInterceptExts.addEventListener('input', () => {
@@ -245,12 +252,24 @@ tabs.forEach(tab => {
     });
 });
 
+function isBlockedGrabberUrl(url) {
+    if (!url) return true;
+    try {
+        const u = new URL(url);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+        if (u.href.startsWith('https://chrome.google.com/webstore')) return true;
+        if (u.hostname === 'chromewebstore.google.com') return true;
+        if (u.href.startsWith('https://microsoftedge.microsoft.com/addons')) return true;
+        return false;
+    } catch (e) {
+        return true;
+    }
+}
+
 function checkPageEligibility() {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
         if (!tabs || !tabs[0]) return;
-        const url     = tabs[0].url || '';
-        const blocked = url.startsWith('chrome:') || url.startsWith('edge:')
-            || url.startsWith('about:') || url.startsWith('https://chrome.google.com/webstore');
+        const blocked     = isBlockedGrabberUrl(tabs[0].url || '');
         const grabInit    = document.getElementById('grabberInit');
         const grabBlocked = document.getElementById('grabberBlocked');
         const grabResults = document.getElementById('grabberResults');
@@ -276,7 +295,9 @@ listContainer.addEventListener('click', (e) => {
     if (copyBtn) {
         const row  = copyBtn.closest('.task-row');
         const task = row && currentTasks.find(t => t.id === row.dataset.id);
-        if (task) { navigator.clipboard.writeText(task.url); showToast('URL Copied'); }
+        if (task) {
+            navigator.clipboard.writeText(task.url).then(() => showToast('URL Copied')).catch(() => {});
+        }
         return;
     }
     const row = e.target.closest('.task-row');
@@ -462,7 +483,7 @@ function updateTaskRow(row, task, avgSpeed, queuedSorted, queuePositionMap) {
     const isAssembling = rawStatus === 'assembling';
     const isConnecting = !!task.isConnecting;
 
-    let percent = task.total > 0 ? Math.round((task.loaded / task.total) * 100) : 0;
+    let percent = task.total > 0 ? Math.min(100, Math.round((task.loaded / task.total) * 100)) : 0;
     if (isComplete || isAssembling) percent = 100;
 
     const showThreads = task.threads && task.threads.length > 1 && !isComplete && !isAssembling;
@@ -532,7 +553,10 @@ function updateTaskRow(row, task, avgSpeed, queuedSorted, queuePositionMap) {
     }
 
     const retryStr = (task.retryCount && task.retryCount > 0) ? ` • Retry ${task.retryCount}` : '';
-    const newMetaLeft = `${formatBytes(task.loaded)} / ${formatBytes(task.total)} • ${percent}%${etaStr}${retryStr}`;
+    const sizeStr  = (task.total === 0 && !isComplete && !isAssembling)
+        ? `${formatBytes(task.loaded)} / Unknown`
+        : `${formatBytes(task.loaded)} / ${formatBytes(task.total)} • ${percent}%`;
+    const newMetaLeft = `${sizeStr}${etaStr}${retryStr}`;
     if (metaLeft.textContent !== newMetaLeft) metaLeft.textContent = newMetaLeft;
 
     let statusText;
@@ -576,7 +600,7 @@ function updateToolbarState() {
         const task = currentTasks.find(t => t.id === id);
         if (!task) return;
         const s = (task.status || '').toLowerCase();
-        if (s === 'running' || s === 'assembling')  canPause = true;
+        if (s === 'running' || s === 'queued') canPause = true;
         // FIX(BUG-10): Remove 'queued' — queued tasks are already pending start
         if (['paused', 'error'].includes(s)) canStart = true;
 
@@ -597,7 +621,9 @@ toolInfo.onclick = () => {
     const task = currentTasks.find(t => t.id === Array.from(selectedIds)[0]);
     if (!task) return;
 
-    const ext = task.filename.includes('.') ? task.filename.split('.').pop().toUpperCase() : 'UNKNOWN';
+    const ext = task.filename.includes('.')
+        ? ((task.filename.split('.').pop() || '').toUpperCase() || 'UNKNOWN')
+        : 'UNKNOWN';
     infName.textContent        = task.filename;
     infType.textContent        = ext + ' File';
     infMime.textContent        = task.mime || '-';
@@ -684,12 +710,18 @@ toolAdd.onclick = () => {
     newUrlInput.focus();
 };
 
-addCancel.onclick    = () => addModal.classList.remove('active');
+addCancel.onclick = () => {
+    if (addUrlTimeout) { clearTimeout(addUrlTimeout); addUrlTimeout = null; }
+    checkUrlSeq++;
+    addModal.classList.remove('active');
+};
 addModeSingle.onclick = () => switchAddMode('single');
 addModeBatch.onclick  = () => switchAddMode('batch');
 
 // FIX: Logic animasi saat switching tab, dan penyesuaian validasi button confirm
 function switchAddMode(mode) {
+    if (addUrlTimeout) { clearTimeout(addUrlTimeout); addUrlTimeout = null; }
+    checkUrlSeq++;
     isBatchMode = mode === 'batch';
     addModeSingle.classList.toggle('active', !isBatchMode);
     addModeBatch.classList.toggle('active',   isBatchMode);
@@ -699,12 +731,13 @@ function switchAddMode(mode) {
 
     addConfirm.disabled = true;
     if (isBatchMode) {
+        urlDetails.classList.add('hidden');
         batchUrlInput.focus();
         const urls = parseBatchUrls(batchUrlInput.value);
         if (urls.length > 0) addConfirm.disabled = false;
     } else {
         newUrlInput.focus();
-        if (newUrlInput.value) triggerUrlCheck(newUrlInput.value);
+        if (newUrlInput.value.trim()) triggerUrlCheck(newUrlInput.value);
     }
 }
 
@@ -717,18 +750,26 @@ batchUrlInput.addEventListener('input', () => {
 function parseBatchUrls(text) {
     return text.split('\n')
         .map(l => l.trim())
-        .filter(l => l.startsWith('http://') || l.startsWith('https://'))
+        .filter(l => {
+            try {
+                const u = new URL(l);
+                return u.protocol === 'http:' || u.protocol === 'https:';
+            } catch (e) {
+                return false;
+            }
+        })
         .slice(0, 50);
 }
 
 pasteBtn.onclick = async () => {
     try {
-        const text = await navigator.clipboard.readText();
-        if (text && text.startsWith('http')) {
-            newUrlInput.value = text;
-            triggerUrlCheck(text);
-            showToast('URL Pasted');
-        }
+        const text = (await navigator.clipboard.readText() || '').trim();
+        if (!text) return;
+        const parsed = new URL(text);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+        newUrlInput.value = text;
+        triggerUrlCheck(text);
+        showToast('URL Pasted');
     } catch (e) {}
 };
 
@@ -752,13 +793,25 @@ batchPasteBtn.onclick = async () => {
 
 newUrlInput.addEventListener('input', (e) => triggerUrlCheck(e.target.value));
 
-function triggerUrlCheck(url) {
-    if (addUrlTimeout) clearTimeout(addUrlTimeout);
+function triggerUrlCheck(rawUrl) {
+    if (addUrlTimeout) { clearTimeout(addUrlTimeout); addUrlTimeout = null; }
+    const seq = ++checkUrlSeq;
     urlDetails.classList.add('hidden');
     addConfirm.disabled = true;
-    if (!url || !url.startsWith('http')) return;
+
+    const url = (rawUrl || '').trim();
+    if (!url) return;
+    try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+    } catch (e) {
+        return;
+    }
 
     addUrlTimeout = setTimeout(() => {
+        addUrlTimeout = null;
+        if (seq !== checkUrlSeq || isBatchMode) return;
+
         urlDetails.classList.remove('hidden');
         urlDetails.innerHTML = '';
         const checking = document.createElement('div');
@@ -769,6 +822,7 @@ function triggerUrlCheck(url) {
         urlDetails.appendChild(checking);
 
         chrome.runtime.sendMessage({ action: 'check_url', url }, (res) => {
+            if (seq !== checkUrlSeq || isBatchMode) return;
             urlDetails.innerHTML = '';
             const addRow = (label, value) => {
                 const row  = document.createElement('div');
@@ -816,8 +870,9 @@ addConfirm.onclick = () => {
         showToast(`${urls.length} task(s) added to queue`);
         document.querySelector('[data-tab="dashboard"]').click();
     } else {
-        if (!newUrlInput.value) return;
-        chrome.runtime.sendMessage({ action: 'add_task', url: newUrlInput.value });
+        const trimmed = newUrlInput.value.trim();
+        if (!trimmed) return;
+        chrome.runtime.sendMessage({ action: 'add_task', url: trimmed });
         addModal.classList.remove('active');
         showToast('Added to queue');
     }
@@ -893,8 +948,10 @@ function loadHistory() {
                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
             // FIX(BUG-14): Warn user when URL contains redacted sensitive params
             copyBtn.onclick = () => {
-                navigator.clipboard.writeText(entry.url);
-                showToast(entry.url.includes('[REDACTED]') ? 'URL Copied (contains redacted params)' : 'URL Copied');
+                navigator.clipboard.writeText(entry.url).then(() => {
+                    const hasRedacted = entry.url.includes('[REDACTED]') || entry.url.includes('%5BREDACTED%5D');
+                    showToast(hasRedacted ? 'URL Copied (contains redacted params)' : 'URL Copied');
+                }).catch(() => {});
             };
 
             row.appendChild(icon);
@@ -908,9 +965,14 @@ function loadHistory() {
 
 toolClearHistory.onclick = () => {
     showConfirm('Clear History', 'Delete all download history permanently?', 'Clear', () => {
-        chrome.runtime.sendMessage({ action: 'clear_history' });
-        loadHistory();
-        showToast('Download history cleared');
+        chrome.runtime.sendMessage({ action: 'clear_history' }, (res) => {
+            if (chrome.runtime.lastError || (res && res.ok === false)) {
+                showToast('Failed to clear history');
+                return;
+            }
+            loadHistory();
+            showToast('Download history cleared');
+        });
     });
 };
 
@@ -932,12 +994,14 @@ function queueCheckItemSize(item, row) {
 function processCheckQueue() {
     if (isCheckingQueue || checkQueue.length === 0) return;
     isCheckingQueue = true;
+    const gen = scanGeneration;
     const batch = checkQueue.splice(0, 5);
     Promise.all(batch.map(({ item, row }) => new Promise(resolve => {
         const sizeEl  = row.querySelector('.grab-size-info');
         const checkEl = row.querySelector('.grab-checksum');
         if (sizeEl) sizeEl.textContent = 'Checking…';
         chrome.runtime.sendMessage({ action: 'check_url', url: item.url }, (res) => {
+            if (gen !== scanGeneration) { resolve(); return; }
             if (res && res.success) {
                 item.cachedSize     = res.size;
                 item.cachedChecksum = res.checksum;
@@ -952,14 +1016,20 @@ function processCheckQueue() {
             }
             resolve();
         });
-    }))).then(() => { isCheckingQueue = false; processCheckQueue(); });
+    }))).then(() => {
+        if (gen !== scanGeneration) return;
+        isCheckingQueue = false;
+        processCheckQueue();
+    });
 }
 
 grabList.addEventListener('click', (e) => {
     const copyBtn = e.target.closest('.copy-url-btn');
     if (copyBtn) {
         const row = copyBtn.closest('.grab-row');
-        if (row?.dataset.url) { navigator.clipboard.writeText(row.dataset.url); showToast('URL Copied'); }
+        if (row?.dataset.url) {
+            navigator.clipboard.writeText(row.dataset.url).then(() => showToast('URL Copied')).catch(() => {});
+        }
         return;
     }
     const row  = e.target.closest('.grab-row');
@@ -1109,12 +1179,25 @@ downloadSelectedBtn.onclick = () => {
 async function performScan() {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab) return;
+    const gen       = ++scanGeneration;
     checkQueue      = [];
     isCheckingQueue = false;
     // FIX(P2-BUG-10): Reset filter on re-scan to avoid hiding new results
     filterInput.value = '';
-    document.getElementById('grabberInit').classList.add('hidden');
-    document.getElementById('grabberResults').classList.remove('hidden');
+    const grabInit    = document.getElementById('grabberInit');
+    const grabBlocked = document.getElementById('grabberBlocked');
+    const grabResults = document.getElementById('grabberResults');
+
+    if (isBlockedGrabberUrl(tab.url || '')) {
+        grabInit.classList.add('hidden');
+        grabResults.classList.add('hidden');
+        grabBlocked.classList.remove('hidden');
+        return;
+    }
+
+    grabInit.classList.add('hidden');
+    grabBlocked.classList.add('hidden');
+    grabResults.classList.remove('hidden');
     grabList.innerHTML = '';
     const loading = document.createElement('div');
     loading.className = 'empty-state';
@@ -1124,12 +1207,17 @@ async function performScan() {
     grabList.appendChild(loading);
 
     chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] }, (results) => {
-        if (!chrome.runtime.lastError && results && results[0]) {
-            grabberLinks = (results[0].result || []).map(link => ({
-                ...link, cachedSize: undefined, isChecking: false, cachedChecksum: '-'
-            }));
-            applyCurrentFilter();
+        if (gen !== scanGeneration) return;
+        if (chrome.runtime.lastError || !results || !results[0]) {
+            grabResults.classList.add('hidden');
+            grabBlocked.classList.remove('hidden');
+            showToast('Cannot scan this page');
+            return;
         }
+        grabberLinks = (results[0].result || []).map(link => ({
+            ...link, cachedSize: undefined, isChecking: false, cachedChecksum: '-'
+        }));
+        applyCurrentFilter();
     });
 }
 

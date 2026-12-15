@@ -13,11 +13,12 @@
     function addItem(url, type) {
         if (!url) return;
         try {
-            const absUrl = new URL(url, document.baseURI).href;
-            if (absUrl.startsWith('chrome:') || absUrl.startsWith('edge:') || absUrl.startsWith('about:') || absUrl.startsWith('blob:') || absUrl.startsWith('data:')) return;
+            const parsed = new URL(url, document.baseURI);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+            const absUrl = parsed.href;
             if (seen.has(absUrl)) return;
 
-            const path = new URL(absUrl).pathname;
+            const path = parsed.pathname;
             if (type === 'link' && !validExtensions.test(path)) return;
             // FIX(P3-BUG-08): Filter images by extension to exclude tracking pixels and tiny icons
             if (type === 'image' && !(/\.(jpe?g|png|gif|webp|svg|bmp|tiff?|avif)(\?|$)/i.test(path))) return;

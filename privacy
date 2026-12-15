@@ -5,12 +5,14 @@ Last updated: July 2026
 CzDM does not collect, transmit, or share any personal data.
 
 Data stored locally on your device:
-- Download history (filename, file size, date, duration)
-- User preferences (theme, thread count, bandwidth settings)
-- Temporary download chunks during active downloads
+- Download history (`filename`, sanitized `url`, `size`, `mime`, `status`, checksums/hashes [`serverHash`, `localCrc32`, `sha256`], `timestamp`, `duration`, `retryCount`)
+- Active/paused download queue state and user preferences (theme, download destination, thread count, bandwidth limit, interception extensions, retry settings, notification preferences)
+- Temporary download chunks during active downloads and file assembly
 
-All data is stored locally using Chrome's storage API and IndexedDB. 
-No data is sent to any external server or third party.
+Sensitive URL credentials (username/password), query parameters/tokens, and sensitive URL fragments are automatically redacted (`[REDACTED]`) before history storage.
+
+All data is stored locally using Chrome's storage API (`chrome.storage.local`), IndexedDB, and the Origin Private File System (OPFS) for temporary file assembly, and is automatically cleaned up upon completion or cancellation.
+No data is sent to any external server or third party (downloads connect directly only to the URLs you choose to download or inspect).
 
 Users can clear all stored data at any time through the extension's 
 Settings and History tabs.

@@ -1,4 +1,5 @@
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id || !request) return;
     if (request.action === "show_page_notification") {
         chrome.storage.local.get('settings', (res) => {
             const theme = res.settings?.theme || 'auto';
@@ -19,6 +20,7 @@ function extractCzdmFilename(url, providedName) {
     if (providedName && providedName !== 'Pending...' && providedName !== 'Google Drive File') {
         return providedName.replace(/^.*[\\\/]/, ''); // Menghapus format path 'C:\...' jika ada
     }
+    if (providedName === 'Google Drive File') return 'Google Drive Document';
     if (!url) return 'Unknown File';
     try {
         if (url.includes('drive.google.com')) return 'Google Drive Document';
@@ -75,26 +77,36 @@ function getThemeStyles(themeMode) {
     }
 }
 
-// Singleton stack container — dibuat sekali, semua notifikasi masuk ke sini
+let shadowNotifHost  = null;
+let shadowNotifStack = null;
+
+// Singleton stack container — terisolasi di dalam closed Shadow DOM
 function getCzdmNotifStack() {
-    const STACK_ID = '__czdm_notif_stack__';
-    let stack = document.getElementById(STACK_ID);
-    if (!stack) {
-        stack = document.createElement('div');
-        stack.id = STACK_ID;
-        stack.style.cssText = `
-            position: fixed;
-            top: 20px;
-            right: 20px;
-            z-index: 2147483647;
-            display: flex;
-            flex-direction: column;
-            gap: 10px;
-            pointer-events: none;
-            font-family: system-ui, -apple-system, sans-serif;
-        `;
-        document.body.appendChild(stack);
+    if (shadowNotifHost && shadowNotifHost.isConnected && shadowNotifStack) {
+        return shadowNotifStack;
     }
+    const HOST_ID = '__czdm_notif_host__';
+    const existing = document.getElementById(HOST_ID);
+    if (existing) existing.remove();
+
+    const host = document.createElement('div');
+    host.id = HOST_ID;
+    host.style.cssText = 'all: initial; position: fixed; top: 20px; right: 20px; z-index: 2147483647; pointer-events: none;';
+
+    const shadow = host.attachShadow({ mode: 'closed' });
+    const stack = document.createElement('div');
+    stack.style.cssText = `
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        pointer-events: none;
+        font-family: system-ui, -apple-system, sans-serif;
+    `;
+    shadow.appendChild(stack);
+    (document.body || document.documentElement).appendChild(host);
+
+    shadowNotifHost  = host;
+    shadowNotifStack = stack;
     return stack;
 }
 
@@ -186,6 +198,10 @@ function showCzdmPrompt(url, providedFilename, fileSize, themeMode, sendResponse
     const displaySize = formatBytes(fileSize);
     const style = getThemeStyles(themeMode);
 
+    const host = document.createElement('div');
+    host.style.cssText = 'all: initial; position: fixed; inset: 0; z-index: 2147483647;';
+    const shadow = host.attachShadow({ mode: 'closed' });
+
     const overlay = document.createElement('div');
     overlay.style.cssText = `
         position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
@@ -253,7 +269,7 @@ function showCzdmPrompt(url, providedFilename, fileSize, themeMode, sendResponse
     btnContainer.style.cssText = 'display: flex; justify-content: flex-end; gap: 12px;';
 
     const btnCancel = document.createElement('button');
-    btnCancel.innerText = 'Cancel';
+    btnCancel.textContent = 'Cancel';
     btnCancel.style.cssText = `
         padding: 8px 16px; border: 1px solid ${themeMode === 'light' ? '#cbd5e1' : '#475569'};
         border-radius: 6px; background: transparent; color: ${style.text}; font-weight: 500; cursor: pointer; transition: background 0.2s;
@@ -263,18 +279,23 @@ function showCzdmPrompt(url, providedFilename, fileSize, themeMode, sendResponse
     btnCancel.onclick = () => { closePrompt(false); };
 
     const btnOk = document.createElement('button');
-    btnOk.innerText = 'Download';
+    btnOk.textContent = 'Download';
     btnOk.style.cssText = 'padding: 8px 16px; border: none; border-radius: 6px; background: #3b82f6; color: #ffffff; font-weight: 500; cursor: pointer; transition: background 0.2s;';
     btnOk.onmouseover = () => btnOk.style.background = '#2563eb';
     btnOk.onmouseout = () => btnOk.style.background = '#3b82f6';
     btnOk.onclick = () => { closePrompt(true); };
 
+    let responded = false;
     function closePrompt(isDownload) {
+        if (responded) return;
+        responded = true;
+        btnCancel.disabled = true;
+        btnOk.disabled = true;
         overlay.style.opacity = '0';
         dialog.style.transform = 'translateY(20px)';
         setTimeout(() => {
-            if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-            sendResponse({ download: isDownload });
+            if (host.parentNode) host.parentNode.removeChild(host);
+            try { sendResponse({ download: isDownload }); } catch (e) {}
         }, 300);
     }
 
@@ -284,7 +305,8 @@ function showCzdmPrompt(url, providedFilename, fileSize, themeMode, sendResponse
     dialog.appendChild(infoBox);
     dialog.appendChild(btnContainer);
     overlay.appendChild(dialog);
-    document.body.appendChild(overlay);
+    shadow.appendChild(overlay);
+    (document.body || document.documentElement).appendChild(host);
 
     requestAnimationFrame(() => {
         overlay.style.opacity = '1';
