@@ -15,12 +15,18 @@
 //   - [BUG] Error handling untuk saveState dan garbage collector.
 // =============================================================================
 
+if (typeof importScripts === 'function' && typeof CzdmYtCipher === 'undefined') {
+    try { importScripts('yt_cipher.js'); } catch (e) { console.error('CzDM: Failed to load yt_cipher.js:', e); }
+}
+
 const DB_NAME      = 'CZDM_DB';
 const DB_VERSION   = 1;
 const CHUNK_SIZE   = 1024 * 1024 * 1; // 1 MB
 const SAVE_INTERVAL = 2000;
 
 const BROWSER_CONN_LIMIT = 6;
+const YT_POT_TTL_MS      = 30 * 60 * 1000;
+const YT_POT_MAX         = 50;
 
 let db                = null;
 let tasks             = new Map();
@@ -33,6 +39,8 @@ let isAssembling             = false;
 let activeAssemblyTaskId     = null;
 const cancelledAssemblyIds   = new Set();
 let offscreenCreatingPromise = null;
+const potCache               = new Map();
+const playerJsCache          = new Map();
 
 const bwThrottle = {
     nextSlot: 0,
@@ -91,6 +99,43 @@ function initDB() {
     });
 }
 
+function rehydrateThreadStates(threadStates) {
+    if (!Array.isArray(threadStates)) return [];
+    return threadStates.map(th => {
+        const committed = (typeof th.flushed === 'number')
+            ? th.flushed
+            : (typeof th.current === 'number' ? th.current : (th.start || 0));
+        return {
+            index:    th.index,
+            start:    th.start || 0,
+            end:      th.end || 0,
+            current:  committed,
+            flushed:  committed,
+            complete: !!th.complete
+        };
+    });
+}
+
+function serializeThreadStates(threads) {
+    if (!Array.isArray(threads)) return [];
+    return threads.map(th => {
+        const committed = (typeof th.flushed === 'number') ? th.flushed : (th.current || 0);
+        return {
+            index:    th.index,
+            start:    th.start,
+            end:      th.end,
+            current:  committed,
+            flushed:  committed,
+            complete: !!th.complete
+        };
+    });
+}
+
+function computeLoadedFromThreads(threads) {
+    if (!Array.isArray(threads)) return 0;
+    return threads.reduce((sum, th) => sum + Math.max(0, (th.flushed ?? th.current ?? 0) - th.start), 0);
+}
+
 async function restoreState() {
     const res = await chrome.storage.local.get(['tasks', 'settings']);
     if (res.settings) appSettings = Object.assign({}, appSettings, res.settings);
@@ -113,26 +158,26 @@ async function restoreState() {
             t.isConnecting   = false;
             t.retryAfter     = 0;
             delete t.blobUrl;
-            t.threads = Array.isArray(t.threadStates)
-                ? t.threadStates.map(th => {
-                    const committed = (typeof th.flushed === 'number')
-                        ? th.flushed
-                        : (typeof th.current === 'number' ? th.current : (th.start || 0));
-                    return {
-                        index:    th.index,
-                        start:    th.start || 0,
-                        end:      th.end || 0,
-                        current:  committed,
-                        flushed:  committed,
-                        complete: !!th.complete
-                    };
-                })
-                : [];
-            if (t.threads.length > 0) {
-                t.loaded = t.threads.reduce((sum, th) => sum + Math.max(0, th.flushed - th.start), 0);
+
+            if (t.type === 'yt_muxed' && t.videoStream && t.audioStream) {
+                t.videoStream.threads = rehydrateThreadStates(t.videoStream.threadStates);
+                t.audioStream.threads = rehydrateThreadStates(t.audioStream.threadStates);
+                if (t.videoStream.threads.length > 0) {
+                    t.videoStream.loaded = computeLoadedFromThreads(t.videoStream.threads);
+                }
+                if (t.audioStream.threads.length > 0) {
+                    t.audioStream.loaded = computeLoadedFromThreads(t.audioStream.threads);
+                }
+                t.loaded = (t.videoStream.loaded || 0) + (t.audioStream.loaded || 0);
+                t.threads = [];
+            } else {
+                t.threads = rehydrateThreadStates(t.threadStates);
+                if (t.threads.length > 0) {
+                    t.loaded = computeLoadedFromThreads(t.threads);
+                }
             }
-            t.prevLoaded   = t.loaded || 0;
-            t.retryCount   = t.retryCount || 0;
+            t.prevLoaded = t.loaded || 0;
+            t.retryCount = t.retryCount || 0;
             if (t.priority === undefined || t.priority === null) t.priority = 50;
         });
 
@@ -168,21 +213,22 @@ function saveState(force = false) {
     lastSaveTime = now;
     const serialized = Array.from(tasks.entries()).map(([id, t]) => {
         const { speed, remainingTime, isConnecting, checkCompletion, handleError, threads, blobUrl, ...cleanTask } = t;
-        cleanTask.threadStates = Array.isArray(threads) ? threads.map(th => {
-            const committed = (typeof th.flushed === 'number') ? th.flushed : (th.current || 0);
-            return {
-                index:    th.index,
-                start:    th.start,
-                end:      th.end,
-                current:  committed,
-                flushed:  committed,
-                complete: !!th.complete
-            };
-        }) : [];
-        if (cleanTask.threadStates.length > 0) {
-            cleanTask.loaded = cleanTask.threadStates.reduce(
-                (sum, th) => sum + Math.max(0, th.flushed - th.start), 0
-            );
+        if (t.type === 'yt_muxed' && t.videoStream && t.audioStream) {
+            const { threads: vTh, ...cleanV } = t.videoStream;
+            const { threads: aTh, ...cleanA } = t.audioStream;
+            cleanV.threadStates = serializeThreadStates(vTh);
+            cleanA.threadStates = serializeThreadStates(aTh);
+            if (cleanV.threadStates.length > 0) cleanV.loaded = computeLoadedFromThreads(cleanV.threadStates);
+            if (cleanA.threadStates.length > 0) cleanA.loaded = computeLoadedFromThreads(cleanA.threadStates);
+            cleanTask.videoStream  = cleanV;
+            cleanTask.audioStream  = cleanA;
+            cleanTask.threadStates = [];
+            cleanTask.loaded       = (cleanV.loaded || 0) + (cleanA.loaded || 0);
+        } else {
+            cleanTask.threadStates = serializeThreadStates(threads);
+            if (cleanTask.threadStates.length > 0) {
+                cleanTask.loaded = computeLoadedFromThreads(cleanTask.threadStates);
+            }
         }
         const copy = JSON.parse(JSON.stringify(cleanTask));
         return [id, copy];
@@ -308,7 +354,8 @@ async function runGarbageCollector() {
         store.openCursor().onsuccess = (e) => {
             const cursor = e.target.result;
             if (cursor) {
-                if (!tasks.has(cursor.value.taskId)) cursor.delete();
+                const baseId = String(cursor.value.taskId || '').replace(/:(v|a)$/, '');
+                if (!tasks.has(baseId)) cursor.delete();
                 cursor.continue();
             }
         };
@@ -702,6 +749,50 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
     }
 });
 
+if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
+    chrome.webRequest.onBeforeRequest.addListener((details) => {
+        try {
+            const u = new URL(details.url);
+            const pot = u.searchParams.get('pot');
+            if (!pot) return;
+            const videoId = u.searchParams.get('docid') || '';
+            const now = Date.now();
+            const setEntry = (key) => {
+                if (potCache.has(key)) potCache.delete(key);
+                potCache.set(key, { pot, updatedAt: now });
+                if (potCache.size > YT_POT_MAX) {
+                    const oldestKey = potCache.keys().next().value;
+                    potCache.delete(oldestKey);
+                }
+            };
+            if (videoId) {
+                if (typeof details.tabId === 'number' && details.tabId >= 0) {
+                    setEntry(`${details.tabId}:${videoId}`);
+                }
+                setEntry(`video:${videoId}`);
+            } else if (typeof details.tabId === 'number' && details.tabId >= 0) {
+                setEntry(`tab:${details.tabId}`);
+            }
+        } catch (e) {}
+    }, { urls: ['*://*.googlevideo.com/videoplayback*'] });
+}
+
+function getCachedPot(tabId, videoId) {
+    const now = Date.now();
+    const candidates = [];
+    if (typeof tabId === 'number' && tabId >= 0 && videoId) candidates.push(`${tabId}:${videoId}`);
+    if (videoId) candidates.push(`video:${videoId}`);
+    if (typeof tabId === 'number' && tabId >= 0) candidates.push(`tab:${tabId}`);
+    for (const key of candidates) {
+        const entry = potCache.get(key);
+        if (entry) {
+            if (now - entry.updatedAt <= YT_POT_TTL_MS) return entry.pot;
+            potCache.delete(key);
+        }
+    }
+    return null;
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id || sender.tab) return false;
     if (!msg || typeof msg.action !== 'string') return false;
@@ -711,6 +802,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case 'add_task':
             initPromise.then(() => queueDownload(msg.url));
             break;
+
+        case 'add_yt_task':
+            initPromise.then(() => queueYouTubeTask(msg));
+            break;
+
+        case 'resolve_yt_streams':
+            initPromise
+                .then(() => handleResolveYtStreams(msg, sendResponse))
+                .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : 'Resolution failed' }));
+            return true;
 
         case 'add_batch_tasks':
             initPromise.then(() => {
@@ -963,9 +1064,398 @@ async function handleCheckUrl(rawUrl, sendResponse) {
     }
 }
 
+async function getYouTubeCipherPair(playerJsUrl) {
+    if (!playerJsUrl || typeof playerJsUrl !== 'string') {
+        return { sigCode: null, sigHelperName: null, nCode: null };
+    }
+    let resolvedUrl = playerJsUrl;
+    if (resolvedUrl.startsWith('/')) {
+        resolvedUrl = `https://www.youtube.com${resolvedUrl}`;
+    }
+    try {
+        const u = new URL(resolvedUrl);
+        if (u.protocol !== 'https:' || u.hostname !== 'www.youtube.com') {
+            return { sigCode: null, sigHelperName: null, nCode: null };
+        }
+    } catch (e) {
+        return { sigCode: null, sigHelperName: null, nCode: null };
+    }
+
+    if (playerJsCache.has(resolvedUrl)) {
+        return playerJsCache.get(resolvedUrl);
+    }
+
+    const resp = await fetch(resolvedUrl);
+    if (!resp.ok) {
+        try { resp.body?.cancel(); } catch (e) {}
+        return { sigCode: null, sigHelperName: null, nCode: null };
+    }
+    const text = await resp.text();
+    const extracted = CzdmYtCipher.extractCipherFunctions(text);
+    if (playerJsCache.size >= 10) {
+        playerJsCache.delete(playerJsCache.keys().next().value);
+    }
+    playerJsCache.set(resolvedUrl, extracted);
+    return extracted;
+}
+
+async function handleResolveYtStreams(msg, sendResponse) {
+    if (typeof CzdmYtCipher === 'undefined') {
+        sendResponse({ ok: false, error: 'YouTube cipher helper not loaded' });
+        return;
+    }
+    const probeData = msg.probeData;
+    if (!probeData || !probeData.isYouTube) {
+        sendResponse({ ok: false, error: probeData?.error || 'Not a YouTube video page' });
+        return;
+    }
+    if (probeData.error) {
+        sendResponse({ ok: false, error: probeData.error });
+        return;
+    }
+
+    const paired = CzdmYtCipher.pairYouTubeFormats(probeData);
+    const items = paired.items || [];
+    if (items.length === 0) {
+        sendResponse({ ok: false, error: 'No playable streams found in streamingData' });
+        return;
+    }
+
+    // Collect unique stream refs across paired and single-stream items
+    const streamRefs = [];
+    const seenRef = new Set();
+    const registerRef = (ref) => {
+        if (!ref || !ref.rawUrl || seenRef.has(ref)) return;
+        seenRef.add(ref);
+        let nParam = null;
+        try {
+            nParam = new URL(ref.rawUrl).searchParams.get('n');
+        } catch (e) {}
+        streamRefs.push({ ref, s: ref.s || null, n: nParam });
+    };
+
+    for (const item of items) {
+        if (item.requiresMux) {
+            registerRef(item.videoStream);
+            registerRef(item.audioStream);
+        } else {
+            registerRef(item.stream);
+        }
+    }
+
+    const needsCipher = streamRefs.some(r => r.s || r.n);
+    let warning = null;
+    let cipherData = { sigCode: null, sigHelperName: null, nCode: null };
+
+    if (needsCipher && probeData.playerJsUrl) {
+        try {
+            cipherData = await getYouTubeCipherPair(probeData.playerJsUrl);
+        } catch (e) {
+            cipherData = { sigCode: null, sigHelperName: null, nCode: null };
+        }
+    }
+
+    const needSandboxEval = streamRefs.some(r => (r.s && cipherData.sigCode) || (r.n && cipherData.nCode));
+    const evalMap = new Map();
+
+    if (needSandboxEval) {
+        try {
+            await ensureOffscreenDocument('YouTube cipher evaluation');
+            const evalPayload = {
+                action:        'eval_yt_cipher',
+                sigCode:       cipherData.sigCode,
+                sigHelperName: cipherData.sigHelperName,
+                nCode:         cipherData.nCode,
+                items:         streamRefs.map((r, idx) => ({ index: idx, s: r.s, n: r.n }))
+            };
+            const evalRes = await chrome.runtime.sendMessage(evalPayload);
+            if (evalRes && evalRes.ok && Array.isArray(evalRes.results)) {
+                evalRes.results.forEach(r => evalMap.set(r.index, r));
+            } else if (evalRes && evalRes.error) {
+                warning = `YouTube cipher evaluation failed (${evalRes.error}); showing direct streams only.`;
+            }
+        } catch (e) {
+            warning = 'Could not evaluate YouTube player cipher; showing direct streams only.';
+        }
+    }
+
+    const cachedPot = getCachedPot(msg.tabId, probeData.videoId);
+    let droppedCiphered = false;
+    let unpatchedN = false;
+
+    const resolveStreamRef = (ref, idx) => {
+        if (!ref || !ref.rawUrl) return null;
+        const evalResult = evalMap.get(idx);
+        if (ref.s) {
+            if (!cipherData.sigCode || !evalResult || !evalResult.sig || evalResult.sig === ref.s) {
+                droppedCiphered = true;
+                return null;
+            }
+        }
+        try {
+            const u = new URL(ref.rawUrl);
+            if (ref.s && evalResult?.sig) {
+                u.searchParams.set(ref.sp || 'signature', evalResult.sig);
+            }
+            const origN = u.searchParams.get('n');
+            if (origN) {
+                if (cipherData.nCode && evalResult?.n) {
+                    u.searchParams.set('n', evalResult.n);
+                } else {
+                    unpatchedN = true;
+                }
+            }
+            if (cachedPot && !u.searchParams.get('pot')) {
+                u.searchParams.set('pot', cachedPot);
+            }
+            const finalStr = u.toString();
+            if (!isValidHttpUrl(finalStr)) return null;
+            return finalStr;
+        } catch (e) {
+            return null;
+        }
+    };
+
+    const refIndex = new Map(streamRefs.map((entry, idx) => [entry.ref, idx]));
+    const resolvedItems = [];
+
+    for (const item of items) {
+        if (item.requiresMux) {
+            const vUrl = resolveStreamRef(item.videoStream, refIndex.get(item.videoStream));
+            const aUrl = resolveStreamRef(item.audioStream, refIndex.get(item.audioStream));
+            if (!vUrl || !aUrl) continue;
+            resolvedItems.push({
+                ...item,
+                videoStream: { itag: item.videoStream.itag, url: vUrl },
+                audioStream: { itag: item.audioStream.itag, url: aUrl }
+            });
+        } else {
+            const sUrl = resolveStreamRef(item.stream, refIndex.get(item.stream));
+            if (!sUrl) continue;
+            resolvedItems.push({
+                ...item,
+                stream: { itag: item.stream.itag, url: sUrl }
+            });
+        }
+    }
+
+    if (!warning) {
+        if (droppedCiphered) {
+            warning = 'Could not parse YouTube player cipher; showing direct/unencrypted streams only.';
+        } else if (unpatchedN) {
+            warning = 'Could not resolve YouTube n-transform; download speed may be throttled.';
+        }
+    }
+
+    if (resolvedItems.length === 0) {
+        sendResponse({ ok: false, error: warning || 'No usable YouTube streams could be resolved' });
+        return;
+    }
+
+    sendResponse({
+        ok:              true,
+        videoId:         probeData.videoId,
+        title:           probeData.title || 'YouTube Video',
+        durationSeconds: probeData.durationSeconds || 0,
+        items:           resolvedItems,
+        warning
+    });
+}
+
+async function queueYouTubeTask(msg) {
+    if (!msg || !msg.item || typeof CzdmYtCipher === 'undefined') return;
+    const item = msg.item;
+    const title = msg.title || 'YouTube Video';
+    const filename = sanitizeFilename(
+        CzdmYtCipher.buildYouTubeFilename(title, item.qualityLabel, item.outputExt)
+    );
+
+    if (!item.requiresMux) {
+        if (item.stream && isValidHttpUrl(item.stream.url)) {
+            await queueDownload(item.stream.url, filename);
+        }
+        return;
+    }
+
+    const vUrl = item.videoStream?.url;
+    const aUrl = item.audioStream?.url;
+    if (!isValidHttpUrl(vUrl) || !isValidHttpUrl(aUrl)) return;
+
+    for (const t of tasks.values()) {
+        if (t.type === 'yt_muxed'
+            && t.muxMeta?.videoId === msg.videoId
+            && t.muxMeta?.itemId === item.id
+            && ['queued', 'running', 'assembling', 'paused'].includes(t.status)) {
+            return;
+        }
+    }
+
+    const id = crypto.randomUUID();
+    const task = {
+        id,
+        type:             'yt_muxed',
+        url:              vUrl,
+        filename,
+        loaded:           0,
+        total:            item.size || 0,
+        status:           'queued',
+        startTime:        Date.now(),
+        isResumable:      true,
+        useCredentials:   false,
+        threads:          [],
+        speed:            0,
+        prevLoaded:       0,
+        remainingTime:    -1,
+        downloadDuration: 0,
+        serverHash:       '-',
+        sha256:           '-',
+        localCrc32:       '-',
+        mime:             item.outputExt === 'webm' ? 'video/webm' : (item.outputExt === 'mkv' ? 'video/x-matroska' : 'video/mp4'),
+        downloadId:       null,
+        retryCount:       0,
+        isConnecting:     false,
+        priority:         getNextPriority(),
+        muxMeta: {
+            videoId:      msg.videoId || '',
+            itemId:       item.id || '',
+            qualityLabel: item.qualityLabel || '',
+            codecLabel:   item.codecLabel || '',
+            videoExt:     item.videoExt || 'mp4',
+            audioExt:     item.audioExt || 'm4a',
+            outputExt:    item.outputExt || 'mp4'
+        },
+        videoStream: {
+            url:         vUrl,
+            finalUrl:    '',
+            storageId:   `${id}:v`,
+            total:       0,
+            loaded:      0,
+            isResumable: false,
+            serverHash:  '-',
+            threads:     [],
+            complete:    false
+        },
+        audioStream: {
+            url:         aUrl,
+            finalUrl:    '',
+            storageId:   `${id}:a`,
+            total:       0,
+            loaded:      0,
+            isResumable: false,
+            serverHash:  '-',
+            threads:     [],
+            complete:    false
+        }
+    };
+    tasks.set(id, task);
+    saveState(true);
+    broadcast();
+    processQueue();
+}
+
+async function probeAndInitStream(task, streamObj, signal, maxThreadsAllowed) {
+    const targetUrl = streamObj ? streamObj.url : task.url;
+    const storageId = streamObj ? streamObj.storageId : task.id;
+    const target    = streamObj || task;
+
+    let response = await fetch(targetUrl, {
+        method: 'GET', headers: { Range: 'bytes=0-0' }, signal
+    });
+
+    if (response.status === 401 || response.status === 403) {
+        try { response.body?.cancel(); } catch (e) {}
+        if (task.type === 'yt_muxed' && typeof CzdmYtCipher !== 'undefined' && CzdmYtCipher.isStreamUrlExpired(targetUrl)) {
+            const err = new Error('YouTube stream URL expired — re-scan video to download');
+            err.fatalNoRetry = true;
+            throw err;
+        }
+        throw new Error(`Access Denied (HTTP ${response.status}). Server requires authentication.`);
+    } else if (!response.ok && response.status !== 206) {
+        try { response.body?.cancel(); } catch (e) {}
+        throw new Error(`HTTP Error ${response.status}`);
+    }
+
+    const previousTotal = target.total || 0;
+    const previousHash  = target.serverHash || '-';
+
+    target.finalUrl    = response.url;
+    const cr           = response.headers.get('content-range');
+    const cl           = response.headers.get('content-length');
+    const parsedCl     = cl ? parseInt(cl, 10) : 0;
+    target.total       = cr ? parseContentRangeTotal(cr) : (Number.isFinite(parsedCl) && parsedCl > 0 ? parsedCl : 0);
+    target.isResumable = (response.status === 206)
+        || (response.headers.get('accept-ranges') === 'bytes') || !!cr;
+    target.serverHash  = (response.headers.get('etag') || '-').replace(/['"]/g, '');
+
+    if (!streamObj) {
+        task.sha256 = response.headers.get('x-checksum-sha256')
+            || response.headers.get('x-amz-checksum-sha256') || '-';
+        task.mime   = response.headers.get('content-type') || 'unknown';
+        const dispName = parseContentDisposition(response.headers.get('content-disposition'));
+        try { response.body?.cancel(); } catch (e) {}
+
+        const cleanDisp = dispName ? dispName.replace(/^.*[\\/]/, '').trim() : '';
+        if (cleanDisp && cleanDisp !== '.' && cleanDisp !== '..') {
+            task.filename = sanitizeFilename(cleanDisp);
+        } else if (!task.filename || task.filename === 'Pending...' || task.filename === 'Google Drive File') {
+            task.filename = extractSafeFilenameFromUrl(task.finalUrl || task.url, `file-${task.id}.bin`);
+        }
+    } else {
+        try { response.body?.cancel(); } catch (e) {}
+    }
+
+    if (target.threads.length > 0 && (
+        (previousTotal > 0 && target.total > 0 && previousTotal !== target.total)
+        || (previousHash !== '-' && target.serverHash !== '-' && previousHash !== target.serverHash)
+        || (!target.isResumable && target.threads.length > 1)
+    )) {
+        await cleanupDB(storageId);
+        target.threads = [];
+        target.loaded  = 0;
+        if (!streamObj) task.prevLoaded = 0;
+    }
+
+    if (target.threads.length === 0) {
+        let hostname = '';
+        try { hostname = new URL(target.finalUrl || target.url).hostname; } catch (e) {}
+        const effectiveMax = Math.min(
+            maxThreadsAllowed,
+            hostname ? getEffectiveMaxThreads(hostname) : appSettings.maxThreads
+        );
+
+        let optimalThreads = 1;
+        if (target.isResumable && target.total > 0) {
+            if      (target.total > 100 * 1024 * 1024) optimalThreads = 8;
+            else if (target.total >  50 * 1024 * 1024) optimalThreads = 6;
+            else if (target.total >  10 * 1024 * 1024) optimalThreads = 4;
+        }
+        optimalThreads = Math.max(1, Math.min(optimalThreads, effectiveMax));
+
+        const partSize = target.total > 0 ? Math.floor(target.total / optimalThreads) : 0;
+        for (let i = 0; i < optimalThreads; i++) {
+            const start = i * partSize;
+            const end   = (i === optimalThreads - 1)
+                ? (target.total > 0 ? target.total - 1 : 0)
+                : (start + partSize - 1);
+            target.threads.push({ index: i, start, end, current: start, flushed: start, complete: false });
+        }
+    } else if (!target.isResumable && target.threads.length <= 1) {
+        await cleanupDB(storageId);
+        target.loaded  = 0;
+        if (!streamObj) task.prevLoaded = 0;
+        target.threads = [{
+            index: 0, start: 0, end: target.total > 0 ? target.total - 1 : 0,
+            current: 0, flushed: 0, complete: false
+        }];
+    } else if (target.threads.length > 1) {
+        target.isResumable = true;
+    }
+}
+
 async function startDownload(task) {
     task.status       = 'running';
     task.isConnecting = true;
+    task.errorMessage = '';
 
     const masterController = new AbortController();
     activeControllers.set(task.id, masterController);
@@ -977,88 +1467,27 @@ async function startDownload(task) {
         if (!db) await initDB();
         if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
-        let response = await fetch(task.url, {
-            method: 'GET', headers: { Range: 'bytes=0-0' }, signal: masterController.signal
-        });
-
-        // SECURITY: Tidak auto-retry dengan credentials untuk mencegah cookie leakage
-        if (response.status === 401 || response.status === 403) {
-            try { response.body?.cancel(); } catch (e) {}
-            throw new Error(`Access Denied (HTTP ${response.status}). Server requires authentication.`);
-        } else if (!response.ok && response.status !== 206) {
-            try { response.body?.cancel(); } catch (e) {}
-            throw new Error(`HTTP Error ${response.status}`);
-        }
-
-        task.isConnecting = false;
-
-        const previousTotal = task.total || 0;
-        const previousHash  = task.serverHash || '-';
-
-        task.finalUrl    = response.url;
-        const cr         = response.headers.get('content-range');
-        const cl         = response.headers.get('content-length');
-        const parsedCl   = cl ? parseInt(cl, 10) : 0;
-        task.total       = cr ? parseContentRangeTotal(cr) : (Number.isFinite(parsedCl) && parsedCl > 0 ? parsedCl : 0);
-        task.isResumable = (response.status === 206)
-            || (response.headers.get('accept-ranges') === 'bytes') || !!cr;
-        task.serverHash  = (response.headers.get('etag') || '-').replace(/['"]/g, '');
-        task.sha256      = response.headers.get('x-checksum-sha256')
-            || response.headers.get('x-amz-checksum-sha256') || '-';
-        task.mime        = response.headers.get('content-type') || 'unknown';
-
-        const dispName = parseContentDisposition(response.headers.get('content-disposition'));
-        try { response.body?.cancel(); } catch (e) {}
-
-        const cleanDisp = dispName ? dispName.replace(/^.*[\\/]/, '').trim() : '';
-        if (cleanDisp && cleanDisp !== '.' && cleanDisp !== '..') {
-            task.filename = sanitizeFilename(cleanDisp);
-        } else if (!task.filename || task.filename === 'Pending...' || task.filename === 'Google Drive File') {
-            task.filename = extractSafeFilenameFromUrl(task.finalUrl || task.url, `file-${task.id}.bin`);
-        }
-
-        if (task.threads.length > 0 && (
-            (previousTotal > 0 && task.total > 0 && previousTotal !== task.total)
-            || (previousHash !== '-' && task.serverHash !== '-' && previousHash !== task.serverHash)
-            || (!task.isResumable && task.threads.length > 1)
-        )) {
-            await cleanupDB(task.id);
-            task.threads    = [];
-            task.loaded     = 0;
-            task.prevLoaded = 0;
-        }
-
-        if (task.threads.length === 0) {
-            let hostname        = '';
-            try { hostname = new URL(task.finalUrl || task.url).hostname; } catch (e) {}
-            const effectiveMax  = hostname ? getEffectiveMaxThreads(hostname) : appSettings.maxThreads;
-
-            let optimalThreads = 1;
-            if (task.isResumable && task.total > 0) {
-                if      (task.total > 100 * 1024 * 1024) optimalThreads = 8;
-                else if (task.total >  50 * 1024 * 1024) optimalThreads = 6;
-                else if (task.total >  10 * 1024 * 1024) optimalThreads = 4;
+        const isYtMux = task.type === 'yt_muxed' && task.videoStream && task.audioStream;
+        if (isYtMux) {
+            if (typeof CzdmYtCipher !== 'undefined' && (
+                CzdmYtCipher.isStreamUrlExpired(task.videoStream.url)
+                || CzdmYtCipher.isStreamUrlExpired(task.audioStream.url)
+            )) {
+                const err = new Error('YouTube stream URL expired — re-scan video to download');
+                err.fatalNoRetry = true;
+                throw err;
             }
-            optimalThreads = Math.min(optimalThreads, effectiveMax);
-
-            const partSize = task.total > 0 ? Math.floor(task.total / optimalThreads) : 0;
-            for (let i = 0; i < optimalThreads; i++) {
-                const start = i * partSize;
-                const end   = (i === optimalThreads - 1)
-                    ? (task.total > 0 ? task.total - 1 : 0)
-                    : (start + partSize - 1);
-                task.threads.push({ index: i, start, end, current: start, flushed: start, complete: false });
-            }
-        } else if (!task.isResumable && task.threads.length <= 1) {
-            await cleanupDB(task.id);
-            task.loaded     = 0;
-            task.prevLoaded = 0;
-            task.threads    = [{
-                index: 0, start: 0, end: task.total > 0 ? task.total - 1 : 0,
-                current: 0, flushed: 0, complete: false
-            }];
-        } else if (task.threads.length > 1) {
-            task.isResumable = true;
+            const videoMax = Math.max(1, appSettings.maxThreads - 1);
+            await Promise.all([
+                probeAndInitStream(task, task.videoStream, masterController.signal, videoMax),
+                probeAndInitStream(task, task.audioStream, masterController.signal, 1)
+            ]);
+            task.isConnecting = false;
+            task.total  = (task.videoStream.total || 0) + (task.audioStream.total || 0);
+            task.loaded = (task.videoStream.loaded || 0) + (task.audioStream.loaded || 0);
+        } else {
+            await probeAndInitStream(task, null, masterController.signal, appSettings.maxThreads);
+            task.isConnecting = false;
         }
 
         if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -1078,9 +1507,13 @@ async function startDownload(task) {
             }
             masterController.signal.addEventListener('abort', onAbort, { once: true });
 
+            const allThreadsDone = () => isYtMux
+                ? (task.videoStream.threads.every(t => t.complete) && task.audioStream.threads.every(t => t.complete))
+                : task.threads.every(t => t.complete);
+
             task.checkCompletion = () => {
                 if (masterController.signal.aborted) return;
-                if (task.threads.every(t => t.complete)) {
+                if (allThreadsDone()) {
                     masterController.signal.removeEventListener('abort', onAbort);
                     task.checkCompletion = null;
                     task.handleError = null;
@@ -1094,12 +1527,19 @@ async function startDownload(task) {
                 reject(e);
             };
 
-            const pending = task.threads.filter(t => !t.complete);
-            if (pending.length === 0) {
+            const launchList = [];
+            if (isYtMux) {
+                task.videoStream.threads.filter(t => !t.complete).forEach(t => launchList.push({ th: t, stream: task.videoStream }));
+                task.audioStream.threads.filter(t => !t.complete).forEach(t => launchList.push({ th: t, stream: task.audioStream }));
+            } else {
+                task.threads.filter(t => !t.complete).forEach(t => launchList.push({ th: t, stream: null }));
+            }
+
+            if (launchList.length === 0) {
                 task.checkCompletion();
             } else {
-                pending.forEach(t => {
-                    downloadThread(task, t, masterController.signal).catch(e => {
+                launchList.forEach(({ th, stream }) => {
+                    downloadThread(task, th, masterController.signal, stream).catch(e => {
                         if (e.name !== 'AbortError') task.handleError?.(e);
                     });
                 });
@@ -1116,7 +1556,7 @@ async function startDownload(task) {
         const isAbort = e.name === 'AbortError';
         if (!isAbort) {
             masterController.abort();
-            const maxRetries = appSettings.maxRetries ?? 3;
+            const maxRetries = e.fatalNoRetry ? 0 : (appSettings.maxRetries ?? 3);
             if (task.retryCount < maxRetries) {
                 task.retryCount++;
                 const delay = Math.pow(2, task.retryCount) * 1000;
@@ -1135,6 +1575,7 @@ async function startDownload(task) {
                 return;
             }
             task.status = 'error';
+            task.errorMessage = e && e.message ? e.message : 'Download failed';
             // FIX(P2-BUG-08): Extract filename from URL if task failed before headers
             if (task.filename === 'Pending...' || task.filename === 'Google Drive File') {
                 task.filename = extractSafeFilenameFromUrl(task.url, task.filename);
@@ -1145,25 +1586,36 @@ async function startDownload(task) {
         saveState(true);
         broadcast();
         processQueue();
-        if (!isAbort) notifyUser('CzDM - Download Failed', task.filename);
+        if (!isAbort) notifyUser('CzDM - Download Failed', task.errorMessage || task.filename);
     }
 }
 
-async function downloadThread(task, threadInfo, signal) {
-    const downloadUrl = task.finalUrl || task.url;
+async function downloadThread(task, threadInfo, signal, streamObj = null) {
+    const target      = streamObj || task;
+    const storageId   = streamObj ? streamObj.storageId : task.id;
+    const downloadUrl = target.finalUrl || target.url;
     let offset = (typeof threadInfo.flushed === 'number') ? threadInfo.flushed : threadInfo.current;
     threadInfo.current = offset;
     threadInfo.flushed = offset;
     let streamPos = offset;
 
-    if (!task.isResumable && offset > 0) {
+    const recomputeLoaded = () => {
+        if (streamObj) {
+            streamObj.loaded = streamObj.threads.reduce((sum, t) => sum + Math.max(0, t.current - t.start), 0);
+            task.loaded = (task.videoStream?.loaded || 0) + (task.audioStream?.loaded || 0);
+        } else {
+            task.loaded = task.threads.reduce((sum, t) => sum + Math.max(0, t.current - t.start), 0);
+        }
+    };
+
+    if (!target.isResumable && offset > 0) {
         offset = streamPos = threadInfo.current = threadInfo.flushed = 0;
-        if (task.threads.length === 1) task.loaded = 0;
-        await cleanupDB(task.id);
+        recomputeLoaded();
+        await cleanupDB(storageId);
     }
 
     const headers = {};
-    if (task.isResumable || task.total > 0) {
+    if (target.isResumable || target.total > 0) {
         const endRange = (threadInfo.end > 0 && threadInfo.end >= offset) ? threadInfo.end : '';
         headers['Range'] = `bytes=${offset}-${endRange}`;
     }
@@ -1176,18 +1628,24 @@ async function downloadThread(task, threadInfo, signal) {
         const resp = await fetch(downloadUrl, options);
         if (!resp.ok && resp.status !== 206 && resp.status !== 200) {
             try { resp.body?.cancel(); } catch (e) {}
+            if (resp.status === 403 && task.type === 'yt_muxed'
+                && typeof CzdmYtCipher !== 'undefined' && CzdmYtCipher.isStreamUrlExpired(downloadUrl)) {
+                const err = new Error('YouTube stream URL expired — re-scan video to download');
+                err.fatalNoRetry = true;
+                throw err;
+            }
             throw new Error(`HTTP ${resp.status}`);
         }
 
         if (offset > 0 && resp.status === 200) {
-            if (task.threads.length > 1) {
+            if (target.threads.length > 1) {
                 try { resp.body?.cancel(); } catch (e) {}
                 throw new Error('Server no longer supports multi-threading. Please restart download.');
             }
             // FIX(BUG-04): Recompute task.loaded from thread states to prevent underflow
             offset = streamPos = threadInfo.current = threadInfo.flushed = threadInfo.start;
-            task.loaded = task.threads.reduce((sum, t) => sum + Math.max(0, t.current - t.start), 0);
-            await cleanupDB(task.id);
+            recomputeLoaded();
+            await cleanupDB(storageId);
         }
 
         const reader          = resp.body.getReader();
@@ -1201,7 +1659,7 @@ async function downloadThread(task, threadInfo, signal) {
             let chunk        = value;
             let isDynamicEnd = false;
 
-            if (task.isResumable && threadInfo.end > 0
+            if (target.isResumable && threadInfo.end > 0
                 && (threadInfo.current + chunk.length > threadInfo.end + 1)) {
                 const allowed = (threadInfo.end + 1) - threadInfo.current;
                 chunk = allowed > 0 ? chunk.slice(0, allowed) : new Uint8Array(0);
@@ -1211,6 +1669,7 @@ async function downloadThread(task, threadInfo, signal) {
             const len = chunk.length;
             if (len > 0) {
                 threadInfo.current += len;
+                if (streamObj) streamObj.loaded += len;
                 task.loaded        += len;
                 chunksArray.push(chunk);
                 bytesInBuffer      += len;
@@ -1223,7 +1682,7 @@ async function downloadThread(task, threadInfo, signal) {
             }
 
             if (bytesInBuffer >= CHUNK_SIZE) {
-                await flushBufferToDB(task.id, chunksArray, bytesInBuffer, streamPos);
+                await flushBufferToDB(storageId, chunksArray, bytesInBuffer, streamPos);
                 streamPos         += bytesInBuffer;
                 threadInfo.flushed = streamPos;
                 chunksArray        = [];
@@ -1238,55 +1697,61 @@ async function downloadThread(task, threadInfo, signal) {
             chunksArray        = [];
             bytesInBuffer      = 0;
             threadInfo.current = threadInfo.flushed;
-            task.loaded        = task.threads.reduce((sum, t) => sum + Math.max(0, t.current - t.start), 0);
+            recomputeLoaded();
             throw new DOMException('Aborted', 'AbortError');
         }
 
         if (bytesInBuffer > 0) {
-            await flushBufferToDB(task.id, chunksArray, bytesInBuffer, streamPos);
+            await flushBufferToDB(storageId, chunksArray, bytesInBuffer, streamPos);
             streamPos         += bytesInBuffer;
             threadInfo.flushed = streamPos;
             chunksArray        = [];
             bytesInBuffer      = 0;
         }
 
-        if (task.isResumable && task.total > 0 && threadInfo.end >= threadInfo.start
+        if (target.isResumable && target.total > 0 && threadInfo.end >= threadInfo.start
             && threadInfo.flushed < threadInfo.end + 1) {
             throw new Error('Unexpected EOF: range incomplete');
         }
-        if (!task.isResumable && task.total > 0 && threadInfo.flushed < task.total) {
+        if (!target.isResumable && target.total > 0 && threadInfo.flushed < target.total) {
             throw new Error('Unexpected EOF: stream truncated');
         }
-        if (!task.isResumable && task.total === 0) {
-            task.total = threadInfo.flushed;
+        if (!target.isResumable && target.total === 0) {
+            target.total = threadInfo.flushed;
+            if (streamObj) {
+                task.total = (task.videoStream?.total || 0) + (task.audioStream?.total || 0);
+            }
         }
 
         threadInfo.complete = true;
         saveState(false);
-        spawnNewThreadIfNeeded(task, signal);
+        spawnNewThreadIfNeeded(task, signal, streamObj);
         task.checkCompletion?.();
 
     } catch (e) {
         threadInfo.current = threadInfo.flushed;
         // FIX: Recompute task.loaded from thread state to prevent underflow/corruption
-        task.loaded = task.threads.reduce((sum, t) => sum + Math.max(0, t.current - t.start), 0);
+        recomputeLoaded();
         if (e.name === 'AbortError') broadcast();
         throw e;
     }
 }
 
-function spawnNewThreadIfNeeded(task, signal) {
-    if (!task.isResumable || task.total <= 0) return;
+function spawnNewThreadIfNeeded(task, signal, streamObj = null) {
+    const target = streamObj || task;
+    if (!target.isResumable || target.total <= 0) return;
+    if (streamObj && streamObj === task.audioStream) return;
 
     let hostname = '';
-    try { hostname = new URL(task.finalUrl || task.url).hostname; } catch (e) {}
-    const effectiveMax  = hostname ? getEffectiveMaxThreads(hostname) : appSettings.maxThreads;
-    const activeThreads = task.threads.filter(t => !t.complete).length;
+    try { hostname = new URL(target.finalUrl || target.url).hostname; } catch (e) {}
+    const baseMax       = hostname ? getEffectiveMaxThreads(hostname) : appSettings.maxThreads;
+    const effectiveMax  = (task.type === 'yt_muxed') ? Math.max(1, baseMax - 1) : baseMax;
+    const activeThreads = target.threads.filter(t => !t.complete).length;
 
     if (activeThreads >= effectiveMax || activeThreads === 0) return;
 
     let largestRemaining = 0, targetThread = null;
-    task.threads.forEach(t => {
+    target.threads.forEach(t => {
         if (!t.complete) {
             const remain = t.end - t.current;
             if (remain > largestRemaining) { largestRemaining = remain; targetThread = t; }
@@ -1298,12 +1763,12 @@ function spawnNewThreadIfNeeded(task, signal) {
         const mid    = targetThread.current + Math.floor(largestRemaining / 2);
         const oldEnd = targetThread.end;
         targetThread.end = mid - 1;
-        const newThread  = { index: task.threads.length, start: mid, end: oldEnd, current: mid, flushed: mid, complete: false };
-        task.threads.push(newThread);
-        task.threads.sort((a, b) => a.start - b.start);
+        const newThread  = { index: target.threads.length, start: mid, end: oldEnd, current: mid, flushed: mid, complete: false };
+        target.threads.push(newThread);
+        target.threads.sort((a, b) => a.start - b.start);
         saveState(true);
         broadcast();
-        downloadThread(task, newThread, signal).catch(e => {
+        downloadThread(task, newThread, signal, streamObj).catch(e => {
             if (e.name !== 'AbortError' && task.handleError) task.handleError(e);
         });
     }
@@ -1333,15 +1798,19 @@ function saveChunk(taskId, offset, data) {
 
 function cleanupDB(taskId) {
     return new Promise((resolve) => {
-        if (!db) return resolve();
+        if (!db || !taskId) return resolve();
         try {
             const tx    = db.transaction(['chunks'], 'readwrite');
             const store = tx.objectStore('chunks');
-            const range = IDBKeyRange.bound([taskId, 0], [taskId, Infinity]);
             tx.oncomplete = () => resolve();
             tx.onerror    = () => resolve();
             tx.onabort    = () => resolve();
-            store.delete(range);
+            const keysToDelete = /:(v|a)$/.test(taskId)
+                ? [taskId]
+                : [taskId, `${taskId}:v`, `${taskId}:a`];
+            for (const key of keysToDelete) {
+                store.delete(IDBKeyRange.bound([key, 0], [key, Infinity]));
+            }
         } catch (e) {
             resolve();
         }
@@ -1396,12 +1865,23 @@ async function processAssemblyQueue() {
     }
     activeAssemblyTaskId = task.id;
     try {
-        await ensureOffscreenDocument('Assembly large file');
-        await chrome.runtime.sendMessage({
-            action: 'assemble_file',
-            taskId: task.id,
-            filename: task.filename
-        });
+        await ensureOffscreenDocument(task.type === 'yt_muxed' ? 'Mux YouTube media' : 'Assembly large file');
+        if (task.type === 'yt_muxed' && task.muxMeta) {
+            await chrome.runtime.sendMessage({
+                action:    'assemble_yt_mux',
+                taskId:    task.id,
+                filename:  task.filename,
+                videoExt:  task.muxMeta.videoExt,
+                audioExt:  task.muxMeta.audioExt,
+                outputExt: task.muxMeta.outputExt
+            });
+        } else {
+            await chrome.runtime.sendMessage({
+                action: 'assemble_file',
+                taskId: task.id,
+                filename: task.filename
+            });
+        }
     } catch (e) {
         assemblyQueue = assemblyQueue.filter(id => id !== task.id);
         if (activeAssemblyTaskId === task.id) activeAssemblyTaskId = null;
@@ -1459,6 +1939,14 @@ function handleAssemblyReport(msg) {
                 task.status     = 'completed';
                 task.finalUrl   = '';
                 task.url        = sanitizeUrlForHistory(task.url);
+                if (task.videoStream) {
+                    task.videoStream.url = '';
+                    task.videoStream.finalUrl = '';
+                }
+                if (task.audioStream) {
+                    task.audioStream.url = '';
+                    task.audioStream.finalUrl = '';
+                }
                 saveState(true); broadcast(); processQueue();
                 addToHistory(task);
                 notifyUser('CzDM - Download Complete', task.filename);
