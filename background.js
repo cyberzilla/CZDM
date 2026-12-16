@@ -209,7 +209,7 @@ async function restoreState() {
 }
 
 function sanitizeTaskForBroadcast(t) {
-    const { checkCompletion, handleError, blobUrl, sabrResume, ...dto } = t;
+    const { checkCompletion, handleError, blobUrl, sabrResume, sabrMtResume, ...dto } = t;
     return dto;
 }
 
@@ -234,6 +234,8 @@ function saveState(force = false) {
             cleanTask.audioStream  = cleanA;
             cleanTask.threadStates = [];
             cleanTask.loaded       = (cleanV.loaded || 0) + (cleanA.loaded || 0);
+        } else if (t.sabrConfig) {
+            cleanTask.threadStates = [];
         } else {
             cleanTask.threadStates = serializeThreadStates(threads);
             if (cleanTask.threadStates.length > 0) {
@@ -365,7 +367,7 @@ async function runGarbageCollector() {
         store.openCursor().onsuccess = (e) => {
             const cursor = e.target.result;
             if (cursor) {
-                const baseId = String(cursor.value.taskId || '').replace(/:(v|a)$/, '');
+                const baseId = String(cursor.value.taskId || '').replace(/:(v|a)(:s\d+)?$|:s\d+$/, '');
                 if (!tasks.has(baseId)) cursor.delete();
                 cursor.continue();
             }
@@ -1975,7 +1977,7 @@ function hasValidSabrResume(task, cfg) {
     return true;
 }
 
-async function runSabrDownloadTask(task, masterController) {
+async function runSabrSingleTask(task, masterController) {
     if (typeof CzdmSabr === 'undefined' || !CzdmSabr.SabrStream) {
         const err = new Error('SABR stream engine not loaded');
         err.fatalNoRetry = true;
@@ -2192,6 +2194,761 @@ async function runSabrDownloadTask(task, masterController) {
             sabrDrainPromises.delete(task.id);
         }
     }
+}
+
+function isInitSegmentBytes(u8) {
+    if (!u8 || u8.byteLength < 8) return false;
+    // MP4/fMP4: 'ftyp' at offset 4..7
+    if (u8[4] === 0x66 && u8[5] === 0x74 && u8[6] === 0x79 && u8[7] === 0x70) return true;
+    // WebM/EBML: 0x1A 0x45 0xDF 0xA3 at offset 0..3
+    if (u8[0] === 0x1A && u8[1] === 0x45 && u8[2] === 0xDF && u8[3] === 0xA3) return true;
+    return false;
+}
+
+function getChunkFromDB(storageId, offset) {
+    return new Promise((resolve, reject) => {
+        if (!db) return reject(new Error('Database not initialized'));
+        try {
+            const tx = db.transaction(['chunks'], 'readonly');
+            const req = tx.objectStore('chunks').get([storageId, offset]);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => reject(req.error || new Error('Failed to read chunk'));
+        } catch (e) {
+            reject(e);
+        }
+    });
+}
+
+function listChunkOffsetsFromDB(storageId) {
+    return new Promise((resolve, reject) => {
+        if (!db) return reject(new Error('Database not initialized'));
+        const offsets = [];
+        try {
+            const tx = db.transaction(['chunks'], 'readonly');
+            const req = tx.objectStore('chunks').openCursor(IDBKeyRange.bound([storageId, 0], [storageId, Infinity]));
+            req.onsuccess = (e) => {
+                const cursor = e.target.result;
+                if (cursor) {
+                    const key = cursor.key;
+                    if (Array.isArray(key) && typeof key[1] === 'number') offsets.push(key[1]);
+                    cursor.continue();
+                } else {
+                    resolve(offsets);
+                }
+            };
+            req.onerror = () => reject(req.error || new Error('Failed to list chunks'));
+        } catch (e) {
+            reject(e);
+        }
+    });
+}
+
+function computeTrackGaps(trackState, endSegNum) {
+    const mediaShards = trackState.shards
+        .filter(s => s.bytes > 0 && s.firstSeg !== null && s.lastSeg !== null)
+        .sort((a, b) => a.firstSeg - b.firstSeg);
+    const gaps = [];
+    if (mediaShards.length === 0) {
+        gaps.push({ startSeg: 1, endSeg: endSegNum || null, startMs: 0, allowInit: !trackState.hasInitWritten });
+        return gaps;
+    }
+    if (mediaShards[0].firstSeg > 1) {
+        gaps.push({
+            startSeg: 1,
+            endSeg: mediaShards[0].firstSeg - 1,
+            startMs: 0,
+            allowInit: !trackState.hasInitWritten
+        });
+    }
+    for (let i = 1; i < mediaShards.length; i++) {
+        const prev = mediaShards[i - 1];
+        const curr = mediaShards[i];
+        if (curr.firstSeg > prev.lastSeg + 1) {
+            gaps.push({
+                startSeg: prev.lastSeg + 1,
+                endSeg: curr.firstSeg - 1,
+                startMs: Math.max(0, prev.lastEndMs || 0),
+                allowInit: false
+            });
+        }
+    }
+    const last = mediaShards[mediaShards.length - 1];
+    if (endSegNum === 0 || last.lastSeg < endSegNum) {
+        gaps.push({
+            startSeg: last.lastSeg + 1,
+            endSeg: endSegNum || null,
+            startMs: Math.max(0, last.lastEndMs || 0),
+            allowInit: false
+        });
+    }
+    if (gaps.length === 0 && !trackState.hasInitWritten) {
+        gaps.push({ startSeg: 1, endSeg: 1, startMs: 0, allowInit: true });
+    }
+    return gaps;
+}
+
+function getOrderedCompleteShards(trackState, endSegNum) {
+    const nonEmpty = trackState.shards.filter(s => s.bytes > 0);
+    if (!trackState.hasInitWritten) {
+        throw new Error('Missing SABR initialization segment');
+    }
+    const initShards = nonEmpty.filter(s => s.hasInit);
+    if (initShards.length !== 1) {
+        throw new Error(`Expected exactly 1 SABR init shard, found ${initShards.length}`);
+    }
+    const initShard = initShards[0];
+    const mediaShards = nonEmpty
+        .filter(s => s.firstSeg !== null && s.lastSeg !== null)
+        .sort((a, b) => a.firstSeg - b.firstSeg);
+    let expected = 1;
+    for (const s of mediaShards) {
+        if (s.firstSeg !== expected) {
+            throw new Error(`SABR segment discontinuity: expected ${expected}, got ${s.firstSeg}`);
+        }
+        expected = s.lastSeg + 1;
+    }
+    if (endSegNum > 0 && expected - 1 !== endSegNum) {
+        throw new Error(`Incomplete SABR stream: got ${expected - 1} of ${endSegNum} segments`);
+    }
+    const ordered = [initShard];
+    for (const s of mediaShards) {
+        if (s.id !== initShard.id) ordered.push(s);
+    }
+    return ordered;
+}
+
+async function mergeShardsIntoFinal(finalStorageId, orderedShards) {
+    await cleanupDB(finalStorageId);
+    let outPos = 0;
+    for (const shard of orderedShards) {
+        const offsets = await listChunkOffsetsFromDB(shard.storageId);
+        offsets.sort((a, b) => a - b);
+        let expectedShardOff = 0;
+        for (const off of offsets) {
+            if (off !== expectedShardOff) {
+                throw new Error(`Shard integrity mismatch on ${shard.storageId}: expected ${expectedShardOff}, got ${off}`);
+            }
+            const rec = await getChunkFromDB(shard.storageId, off);
+            if (!rec || !rec.data) {
+                throw new Error(`Missing shard chunk ${shard.storageId}@${off}`);
+            }
+            const len = rec.data.byteLength;
+            await saveChunk(finalStorageId, outPos, rec.data);
+            outPos += len;
+            expectedShardOff += len;
+        }
+        await cleanupDB(shard.storageId);
+    }
+    return outPos;
+}
+
+function getSabrTotalFlushedBytes(mtState, isMux) {
+    const sum = (t) => t.shards.reduce((acc, s) => acc + (s.bytes || 0), 0);
+    return isMux ? (sum(mtState.video) + sum(mtState.audio)) : sum(mtState.audio);
+}
+
+function serializeSabrMtState(mtState, cfg) {
+    const pack = (t) => ({
+        hasInitWritten: t.hasInitWritten,
+        endSegNum: t.endSegNum || 0,
+        shards: t.shards
+            .filter(s => s.bytes > 0 && (s.hasInit || s.firstSeg !== null))
+            .map(s => ({
+                id: s.id,
+                storageId: s.storageId,
+                hasInit: !!s.hasInit,
+                firstSeg: s.firstSeg,
+                lastSeg: s.lastSeg,
+                lastEndMs: s.lastEndMs || 0,
+                bytes: s.bytes
+            }))
+    });
+    return {
+        nextShardId: mtState.nextShardId,
+        approxDurationMs: mtState.approxDurationMs,
+        serverAbrStreamingUrl: cfg.serverAbrStreamingUrl,
+        video: pack(mtState.video),
+        audio: pack(mtState.audio)
+    };
+}
+
+function hydrateSabrMtState(task, cfg, approxDurationMs) {
+    const isMux = task.type === 'yt_muxed';
+    const makeTrack = (tag, saved) => {
+        const segOwner = new Map();
+        const shards = [];
+        if (saved && Array.isArray(saved.shards)) {
+            for (const s of saved.shards) {
+                if (!s || !(s.bytes > 0)) continue;
+                const copy = {
+                    id: s.id,
+                    storageId: s.storageId,
+                    hasInit: !!s.hasInit,
+                    firstSeg: s.firstSeg ?? null,
+                    lastSeg: s.lastSeg ?? null,
+                    lastEndMs: s.lastEndMs || 0,
+                    bytes: s.bytes
+                };
+                shards.push(copy);
+                if (copy.firstSeg !== null && copy.lastSeg !== null) {
+                    for (let n = copy.firstSeg; n <= copy.lastSeg; n++) {
+                        segOwner.set(n, copy.id);
+                    }
+                }
+            }
+        }
+        return {
+            tag,
+            hasInitWritten: !!(saved && saved.hasInitWritten && shards.some(s => s.hasInit)),
+            endSegNum: (saved && saved.endSegNum) || 0,
+            segOwner,
+            shards
+        };
+    };
+
+    const r = task.sabrMtResume;
+    const valid = r && r.serverAbrStreamingUrl === cfg.serverAbrStreamingUrl && r.audio;
+    const video = makeTrack(isMux ? `${task.id}:v` : '', valid ? r.video : null);
+    const audio = makeTrack(isMux ? `${task.id}:a` : task.id, valid ? r.audio : null);
+    const maxId = Math.max(-1, ...video.shards.map(s => s.id), ...audio.shards.map(s => s.id));
+    return {
+        valid: !!valid,
+        nextShardId: valid ? Math.max(r.nextShardId || 0, maxId + 1) : 0,
+        approxDurationMs: (valid && r.approxDurationMs) || approxDurationMs,
+        video,
+        audio
+    };
+}
+
+function updateSabrMtProgressUI(task, mtState, isMux, workerCount, workerProgress) {
+    const primary = isMux ? mtState.video : mtState.audio;
+    const endSeg = primary.endSegNum || 0;
+    const totalEst = Math.max(task.total || 0, task.loaded || 0, 1);
+    const slotCount = Math.max(1, workerCount);
+    const slotSize = Math.floor(totalEst / slotCount);
+    const threads = [];
+    for (let i = 0; i < slotCount; i++) {
+        const start = i * slotSize;
+        const end = (i === slotCount - 1) ? totalEst - 1 : ((i + 1) * slotSize - 1);
+        const span = Math.max(1, end - start + 1);
+        const wp = workerProgress[i];
+        let frac = 0;
+        if (wp) {
+            if (wp.done) {
+                frac = 1;
+            } else if (endSeg > 0 && wp.expectedSegs > 0) {
+                frac = Math.min(0.99, wp.writtenSegs / wp.expectedSegs);
+            } else if (wp.writtenBytes > 0) {
+                frac = Math.min(0.95, wp.writtenBytes / span);
+            }
+        }
+        const cur = start + Math.floor(span * frac);
+        threads.push({ index: i, start, end, current: cur, flushed: cur, complete: !!(wp && wp.done) });
+    }
+    task.threads = threads;
+}
+
+async function runSabrMultiThreadTask(task, masterController, targetWorkers, approxDurationMs) {
+    if (typeof CzdmSabr === 'undefined' || !CzdmSabr.SabrStream) {
+        const err = new Error('SABR stream engine not loaded');
+        err.fatalNoRetry = true;
+        throw err;
+    }
+    const cfg = task.sabrConfig;
+    if (typeof CzdmYtCipher !== 'undefined' && CzdmYtCipher.isStreamUrlExpired(cfg.serverAbrStreamingUrl)) {
+        const err = new Error('YouTube stream URL expired — re-scan video to download');
+        err.fatalNoRetry = true;
+        throw err;
+    }
+
+    const prevDrain = sabrDrainPromises.get(task.id);
+    if (prevDrain) await prevDrain.catch(() => {});
+    if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+    const session = await ensureSabrPoToken(cfg.tabId, cfg.videoId, cfg.serverAbrStreamingUrl, masterController.signal);
+    if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+    let drainResolve = null;
+    const drainPromise = new Promise(resolve => { drainResolve = resolve; });
+    sabrDrainPromises.set(task.id, drainPromise);
+
+    const isMux = task.type === 'yt_muxed';
+    const mtState = hydrateSabrMtState(task, cfg, approxDurationMs);
+    if (!mtState.valid) {
+        task.sabrMtResume = null;
+        await cleanupDB(task.id);
+        task.loaded = 0;
+        task.prevLoaded = 0;
+        if (task.videoStream) { task.videoStream.loaded = 0; task.videoStream.total = 0; task.videoStream.complete = false; }
+        if (task.audioStream) { task.audioStream.loaded = 0; task.audioStream.total = 0; task.audioStream.complete = false; }
+    } else {
+        const restored = getSabrTotalFlushedBytes(mtState, isMux);
+        task.loaded = restored;
+        task.prevLoaded = restored;
+        if (task.videoStream) task.videoStream.loaded = mtState.video.shards.reduce((a, s) => a + s.bytes, 0);
+        if (task.audioStream) task.audioStream.loaded = mtState.audio.shards.reduce((a, s) => a + s.bytes, 0);
+    }
+
+    const sabrFormats = cfg.formats.map(f => CzdmSabr.buildSabrFormat(f));
+    const clientInfo = session.clientInfo
+        ? { ...session.clientInfo }
+        : { clientName: 1, clientVersion: cfg.clientVersion || '2.20261214.11.00', osName: 'Windows', osVersion: '10.0', hl: 'en_US' };
+
+    const activeSabrs = new Set();
+    let hardAborted = false;
+    let firstFatalError = null;
+    const abortAllWorkers = () => {
+        hardAborted = true;
+        for (const s of activeSabrs) s.abort().catch(() => {});
+    };
+    sabrHardAborters.set(task.id, abortAllWorkers);
+    masterController.signal.addEventListener('abort', abortAllWorkers, { once: true });
+
+    const runOneWorker = async (plan, workerProgressSlot) => {
+        const needVideo = isMux && !plan.audioOnly;
+        const vShard = needVideo ? {
+            id: mtState.nextShardId++,
+            storageId: `${mtState.video.tag}:s${mtState.nextShardId - 1}`,
+            hasInit: false,
+            firstSeg: null,
+            lastSeg: null,
+            lastEndMs: 0,
+            bytes: 0
+        } : null;
+        const aShard = {
+            id: mtState.nextShardId++,
+            storageId: `${mtState.audio.tag}:s${mtState.nextShardId - 1}`,
+            hasInit: false,
+            firstSeg: null,
+            lastSeg: null,
+            lastEndMs: 0,
+            bytes: 0
+        };
+        if (vShard) mtState.video.shards.push(vShard);
+        mtState.audio.shards.push(aShard);
+
+        const sabr = new CzdmSabr.SabrStream({
+            videoId:                      cfg.videoId,
+            fetchFunction:                (input, init) => fetch(input, { ...init, credentials: 'omit' }),
+            serverAbrStreamingUrl:        cfg.serverAbrStreamingUrl,
+            videoPlaybackUstreamerConfig: cfg.ustreamerConfig,
+            formats:                      sabrFormats,
+            clientInfo,
+            poToken:                      session.poTokenB64
+        });
+        activeSabrs.add(sabr);
+
+        let workerStoppedSelf = false;
+        let workerErr = null;
+        const segQueues = { video: [], audio: [] };
+        const prevLastSeg = { video: -1, audio: -1 };
+        const trackDone = { video: !needVideo, audio: false };
+
+        const stopSelfIfDone = () => {
+            if (trackDone.video && trackDone.audio && !workerStoppedSelf) {
+                workerStoppedSelf = true;
+                sabr.abort().catch(() => {});
+            }
+        };
+
+        sabr.on('streamProtectionStatusUpdate', (sps) => {
+            if (masterController.signal.aborted || hardAborted || workerStoppedSelf) return;
+            if (sps && sps.status === 3 && !firstFatalError) {
+                const fe = new Error('YouTube stream protection rejected token — refresh YouTube tab, play briefly, and retry');
+                fe.fatalNoRetry = true;
+                firstFatalError = fe;
+                abortAllWorkers();
+            }
+        });
+        sabr.on('error', (err) => {
+            if (masterController.signal.aborted || hardAborted || workerStoppedSelf) return;
+            workerErr = err instanceof Error ? err : new Error(String(err || 'SABR stream error'));
+        });
+        sabr.on('trackStateUpdate', (tc) => {
+            for (const type of (needVideo ? ['video', 'audio'] : ['audio'])) {
+                const tr = tc[type];
+                if (!tr) continue;
+                const ts = type === 'video' ? mtState.video : mtState.audio;
+                if (tr.endSegmentNum > 0) ts.endSegNum = tr.endSegmentNum;
+                const br = tr.bufferedRangeSummary;
+                if (br && br.endSegmentIndex !== prevLastSeg[type]) {
+                    const segMeta = tr.trackedSegments && tr.trackedSegments.get(br.endSegmentIndex);
+                    segQueues[type].push({
+                        segNum: br.endSegmentIndex,
+                        endTimeMs: segMeta ? segMeta.endTimeMs : 0
+                    });
+                    prevLastSeg[type] = br.endSegmentIndex;
+                }
+            }
+        });
+
+        const pipeShardTrack = async (stream, type, shard, allowInit, minSeg, maxSeg, streamObj) => {
+            const trackState = type === 'video' ? mtState.video : mtState.audio;
+            const reader = stream.getReader();
+            let streamPos = 0;
+            let bytesInBuffer = 0;
+            let chunksArray = [];
+            let pendingHasInit = false;
+            let pendingFirstSeg = null;
+            let pendingLastSeg = null;
+            let pendingLastEndMs = 0;
+            let lastBroadcastTime = Date.now();
+            let wroteCount = 0;
+
+            const flushPending = async () => {
+                if (bytesInBuffer <= 0) return;
+                await flushBufferToDB(shard.storageId, chunksArray, bytesInBuffer, streamPos);
+                streamPos += bytesInBuffer;
+                chunksArray = [];
+                bytesInBuffer = 0;
+                shard.bytes = streamPos;
+                if (pendingHasInit) shard.hasInit = true;
+                if (pendingFirstSeg !== null) shard.firstSeg = pendingFirstSeg;
+                if (pendingLastSeg !== null) shard.lastSeg = pendingLastSeg;
+                if (pendingLastEndMs > 0) shard.lastEndMs = pendingLastEndMs;
+            };
+
+            try {
+                while (true) {
+                    if (masterController.signal.aborted || hardAborted || workerStoppedSelf) break;
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (masterController.signal.aborted || hardAborted || workerStoppedSelf) break;
+
+                    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+                    if (chunk.byteLength === 0) continue;
+
+                    // Keep draining finished track without cancelling reader (cancelling one stream aborts SabrStream's other track).
+                    if (trackDone[type]) {
+                        if (!isInitSegmentBytes(chunk)) segQueues[type].shift();
+                        continue;
+                    }
+
+                    let accept = false;
+                    let segNum = -1;
+                    let finishedTrackNow = false;
+                    if (isInitSegmentBytes(chunk)) {
+                        if (allowInit && !trackState.hasInitWritten && !pendingHasInit) {
+                            trackState.hasInitWritten = true;
+                            pendingHasInit = true;
+                            accept = true;
+                        }
+                    } else {
+                        const segInfo = segQueues[type].shift();
+                        if (!segInfo) {
+                            throw new Error(`Missing SABR segment metadata on ${type}`);
+                        }
+                        segNum = segInfo.segNum;
+                        if (pendingFirstSeg === null) {
+                            if (minSeg && segNum < minSeg) {
+                                accept = false;
+                            } else if (maxSeg !== null && segNum > maxSeg) {
+                                finishedTrackNow = true;
+                            } else if (trackState.segOwner.has(segNum)) {
+                                if ((maxSeg !== null && segNum >= maxSeg)
+                                    || (trackState.endSegNum > 0 && segNum >= trackState.endSegNum)
+                                    || (trackState.segOwner.has(segNum + 1) && maxSeg !== null && segNum + 1 >= maxSeg)) {
+                                    finishedTrackNow = true;
+                                } else {
+                                    accept = false;
+                                }
+                            } else {
+                                trackState.segOwner.set(segNum, shard.id);
+                                pendingFirstSeg = segNum;
+                                pendingLastSeg = segNum;
+                                pendingLastEndMs = segInfo.endTimeMs || 0;
+                                accept = true;
+                            }
+                        } else if (segNum <= pendingLastSeg) {
+                            accept = false;
+                        } else if (segNum === pendingLastSeg + 1) {
+                            if ((maxSeg !== null && segNum > maxSeg) || trackState.segOwner.has(segNum)) {
+                                finishedTrackNow = true;
+                            } else {
+                                trackState.segOwner.set(segNum, shard.id);
+                                pendingLastSeg = segNum;
+                                pendingLastEndMs = segInfo.endTimeMs || 0;
+                                accept = true;
+                            }
+                        } else {
+                            throw new Error(`Unexpected SABR segment jump on ${type}: ${pendingLastSeg} -> ${segNum}`);
+                        }
+                    }
+
+                    if (accept) {
+                        const len = chunk.byteLength;
+                        chunksArray.push(chunk);
+                        bytesInBuffer += len;
+                        wroteCount++;
+                        task.loaded += len;
+                        if (streamObj) streamObj.loaded += len;
+                        if (task.total > 0 && task.loaded > task.total) task.total = task.loaded;
+                        if (workerProgressSlot && ((isMux && type === 'video') || (!isMux && type === 'audio'))) {
+                            workerProgressSlot.writtenSegs++;
+                            workerProgressSlot.writtenBytes += len;
+                        }
+
+                        if (!masterController.signal.aborted && !hardAborted) {
+                            await bwThrottle.check(len, masterController.signal);
+                        }
+
+                        if (bytesInBuffer >= CHUNK_SIZE) {
+                            await flushPending();
+                            throttledSave();
+                        }
+
+                        if (Date.now() - lastBroadcastTime > 400) {
+                            updateSabrMtProgressUI(task, mtState, isMux, workerProgressSlot ? workerProgressSlot.totalWorkers : 1, workerProgressSlot ? workerProgressSlot.allSlots : []);
+                            broadcast();
+                            lastBroadcastTime = Date.now();
+                        }
+
+                        if (segNum >= 1) {
+                            const hitEnd = trackState.endSegNum > 0 && segNum >= trackState.endSegNum;
+                            const hitMax = maxSeg !== null && segNum >= maxSeg;
+                            const hitNeighbor = trackState.segOwner.has(segNum + 1);
+                            if (hitEnd || hitMax || hitNeighbor) finishedTrackNow = true;
+                        }
+                    }
+
+                    if (finishedTrackNow) {
+                        trackDone[type] = true;
+                        if (tasks.has(task.id) && bytesInBuffer > 0) {
+                            await flushPending();
+                        }
+                        if (trackDone.video && trackDone.audio) {
+                            stopSelfIfDone();
+                            break;
+                        }
+                    }
+                }
+
+                // Flush all complete segments we already accepted unless task was cancelled.
+                if (tasks.has(task.id) && bytesInBuffer > 0) {
+                    await flushPending();
+                }
+            } catch (err) {
+                if (tasks.has(task.id) && bytesInBuffer > 0) {
+                    try { await flushPending(); } catch (fe) {}
+                }
+                if (!workerStoppedSelf && !masterController.signal.aborted && !hardAborted) {
+                    throw err;
+                }
+            } finally {
+                trackDone[type] = true;
+                stopSelfIfDone();
+                try {
+                    const p = reader.cancel();
+                    if (p && typeof p.catch === 'function') p.catch(() => {});
+                } catch (e) {}
+            }
+            return wroteCount;
+        };
+
+        try {
+            const trackMode = (CzdmSabr.EnabledTrackTypes && needVideo)
+                ? CzdmSabr.EnabledTrackTypes.VIDEO_AND_AUDIO
+                : (CzdmSabr.EnabledTrackTypes ? CzdmSabr.EnabledTrackTypes.AUDIO_ONLY : 1);
+            const startOpts = needVideo
+                ? { videoFormat: cfg.videoItag, audioFormat: cfg.audioItag, enabledTrackTypes: trackMode, startTimeMs: plan.startMs }
+                : { audioFormat: cfg.audioItag, enabledTrackTypes: trackMode, startTimeMs: plan.startMs };
+
+            const started = sabr.start(startOpts);
+            const tasksArr = [
+                pipeShardTrack(started.audioStream, 'audio', aShard, plan.allowAudioInit, plan.minAudioSeg, plan.maxAudioSeg, isMux ? task.audioStream : null)
+            ];
+            if (needVideo) {
+                tasksArr.unshift(
+                    pipeShardTrack(started.videoStream, 'video', vShard, plan.allowVideoInit, plan.minVideoSeg, plan.maxVideoSeg, task.videoStream)
+                );
+            }
+            const counts = await Promise.all(tasksArr);
+            if (workerProgressSlot) workerProgressSlot.done = true;
+            if (workerErr && !workerStoppedSelf && !masterController.signal.aborted && !hardAborted) {
+                throw workerErr;
+            }
+            return counts.reduce((a, c) => a + c, 0);
+        } finally {
+            activeSabrs.delete(sabr);
+            sabr.abort().catch(() => {});
+        }
+    };
+
+    try {
+        task.isConnecting = false;
+
+        // Build initial worker plans: either fresh time-split across duration, or gap-fill from saved shards.
+        let plans = [];
+        if (!mtState.valid) {
+            const W = Math.max(1, targetWorkers);
+            for (let i = 0; i < W; i++) {
+                plans.push({
+                    startMs: Math.floor((approxDurationMs * i) / W),
+                    audioOnly: !isMux,
+                    allowVideoInit: isMux && i === 0,
+                    allowAudioInit: i === 0,
+                    minVideoSeg: 1,
+                    maxVideoSeg: null,
+                    minAudioSeg: 1,
+                    maxAudioSeg: null
+                });
+            }
+        } else {
+            const vGaps = isMux ? computeTrackGaps(mtState.video, mtState.video.endSegNum) : [];
+            const aGaps = computeTrackGaps(mtState.audio, mtState.audio.endSegNum);
+            const primaryGaps = isMux ? (vGaps.length > 0 ? vGaps : aGaps) : aGaps;
+            const audioOnlyCatchup = isMux && vGaps.length === 0 && aGaps.length > 0;
+            for (let i = 0; i < Math.min(targetWorkers, primaryGaps.length); i++) {
+                const g = primaryGaps[i];
+                if (audioOnlyCatchup) {
+                    plans.push({
+                        startMs: g.startMs,
+                        audioOnly: true,
+                        allowVideoInit: false,
+                        allowAudioInit: g.allowInit,
+                        minVideoSeg: 1,
+                        maxVideoSeg: null,
+                        minAudioSeg: g.startSeg,
+                        maxAudioSeg: g.endSeg
+                    });
+                } else {
+                    const aGap = aGaps[i];
+                    plans.push({
+                        startMs: aGap ? Math.min(g.startMs, aGap.startMs) : g.startMs,
+                        audioOnly: !isMux,
+                        allowVideoInit: isMux && g.allowInit,
+                        allowAudioInit: isMux ? (aGap ? aGap.allowInit : !mtState.audio.hasInitWritten) : g.allowInit,
+                        minVideoSeg: isMux ? g.startSeg : 1,
+                        maxVideoSeg: isMux ? g.endSeg : null,
+                        minAudioSeg: isMux ? (aGap ? aGap.startSeg : 1) : g.startSeg,
+                        maxAudioSeg: isMux ? (aGap ? aGap.endSeg : null) : g.endSeg
+                    });
+                }
+            }
+        }
+
+        const makeProgressSlots = (count) => {
+            const endSeg = (isMux ? mtState.video.endSegNum : mtState.audio.endSegNum) || 0;
+            const per = endSeg > 0 ? Math.ceil(endSeg / count) : 0;
+            const arr = [];
+            for (let i = 0; i < count; i++) {
+                arr.push({ totalWorkers: count, allSlots: arr, writtenSegs: 0, writtenBytes: 0, expectedSegs: per, done: false });
+            }
+            return arr;
+        };
+
+        if (plans.length > 0) {
+            const slots = makeProgressSlots(plans.length);
+            updateSabrMtProgressUI(task, mtState, isMux, plans.length, slots);
+            saveState(true);
+            broadcast();
+            await Promise.all(plans.map((p, i) => runOneWorker(p, slots[i])));
+        }
+
+        // Catch-up pass(es) if any small boundary gap remains between workers (e.g. audio vs video length difference).
+        for (let pass = 0; pass < 4; pass++) {
+            if (masterController.signal.aborted || hardAborted) break;
+            const vGaps = isMux ? computeTrackGaps(mtState.video, mtState.video.endSegNum) : [];
+            const aGaps = computeTrackGaps(mtState.audio, mtState.audio.endSegNum);
+            if (vGaps.length === 0 && aGaps.length === 0) break;
+
+            const catchPlans = [];
+            const audioOnlyOnly = isMux && vGaps.length === 0 && aGaps.length > 0;
+            const srcGaps = audioOnlyOnly ? aGaps : (isMux ? vGaps : aGaps);
+            for (let i = 0; i < Math.min(targetWorkers, srcGaps.length); i++) {
+                const g = srcGaps[i];
+                catchPlans.push({
+                    startMs: g.startMs,
+                    audioOnly: !isMux || audioOnlyOnly,
+                    allowVideoInit: isMux && !audioOnlyOnly && g.allowInit,
+                    allowAudioInit: (!isMux || audioOnlyOnly) ? g.allowInit : !mtState.audio.hasInitWritten,
+                    minVideoSeg: (isMux && !audioOnlyOnly) ? g.startSeg : 1,
+                    maxVideoSeg: (isMux && !audioOnlyOnly) ? g.endSeg : null,
+                    minAudioSeg: (!isMux || audioOnlyOnly) ? g.startSeg : 1,
+                    maxAudioSeg: (!isMux || audioOnlyOnly) ? g.endSeg : null
+                });
+            }
+            const catchSlots = makeProgressSlots(catchPlans.length);
+            const wrote = (await Promise.all(catchPlans.map((p, i) => runOneWorker(p, catchSlots[i])))).reduce((a, b) => a + b, 0);
+            if (wrote === 0) {
+                throw new Error('SABR multithread gap fill made no progress');
+            }
+        }
+
+        if (masterController.signal.aborted || hardAborted) {
+            if (tasks.has(task.id)) {
+                const saved = serializeSabrMtState(mtState, cfg);
+                const flushedLoaded = getSabrTotalFlushedBytes(mtState, isMux);
+                task.sabrMtResume = (saved.audio.shards.length > 0 || saved.video.shards.length > 0) ? saved : null;
+                task.loaded = flushedLoaded;
+                task.prevLoaded = flushedLoaded;
+                if (task.videoStream) task.videoStream.loaded = mtState.video.shards.reduce((a, s) => a + s.bytes, 0);
+                if (task.audioStream) task.audioStream.loaded = mtState.audio.shards.reduce((a, s) => a + s.bytes, 0);
+                saveState(true);
+                broadcast();
+            }
+            if (firstFatalError) throw firstFatalError;
+            throw new DOMException('Aborted', 'AbortError');
+        }
+
+        // Verify contiguous coverage and stream-merge shards into final IndexedDB keys.
+        const aOrdered = getOrderedCompleteShards(mtState.audio, mtState.audio.endSegNum);
+        const aFinal = await mergeShardsIntoFinal(isMux ? `${task.id}:a` : task.id, aOrdered);
+        let vFinal = 0;
+        if (isMux) {
+            const vOrdered = getOrderedCompleteShards(mtState.video, mtState.video.endSegNum);
+            vFinal = await mergeShardsIntoFinal(`${task.id}:v`, vOrdered);
+            if (task.videoStream) { task.videoStream.total = vFinal; task.videoStream.loaded = vFinal; task.videoStream.complete = true; }
+            if (task.audioStream) { task.audioStream.total = aFinal; task.audioStream.loaded = aFinal; task.audioStream.complete = true; }
+        }
+        task.sabrMtResume = null;
+        task.threads = [];
+        task.total = isMux ? (vFinal + aFinal) : aFinal;
+        task.loaded = task.total;
+    } catch (err) {
+        if (tasks.has(task.id)) {
+            const saved = serializeSabrMtState(mtState, cfg);
+            const flushedLoaded = getSabrTotalFlushedBytes(mtState, isMux);
+            if (saved.audio.shards.length > 0 || saved.video.shards.length > 0) {
+                task.sabrMtResume = saved;
+                task.loaded = flushedLoaded;
+                task.prevLoaded = flushedLoaded;
+                if (task.videoStream) task.videoStream.loaded = mtState.video.shards.reduce((a, s) => a + s.bytes, 0);
+                if (task.audioStream) task.audioStream.loaded = mtState.audio.shards.reduce((a, s) => a + s.bytes, 0);
+            }
+            saveState(true);
+        }
+        if (firstFatalError) throw firstFatalError;
+        if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        throw err;
+    } finally {
+        masterController.signal.removeEventListener('abort', abortAllWorkers);
+        if (sabrHardAborters.get(task.id) === abortAllWorkers) {
+            sabrHardAborters.delete(task.id);
+        }
+        abortAllWorkers();
+        if (drainResolve) drainResolve();
+        if (sabrDrainPromises.get(task.id) === drainPromise) {
+            sabrDrainPromises.delete(task.id);
+        }
+    }
+}
+
+async function runSabrDownloadTask(task, masterController) {
+    const cfg = task.sabrConfig;
+    const approxDurationMs = Math.max(
+        ...((cfg && Array.isArray(cfg.formats) ? cfg.formats : []).map(f => Number(f.approxDurationMs || 0)).filter(n => n > 0)),
+        0
+    );
+    const maxW = Math.min(4, Math.max(1, appSettings.maxThreads || 4));
+    const useSingle = !!task.sabrResume && !task.sabrMtResume;
+    if (!useSingle && (task.sabrMtResume || (maxW >= 2 && approxDurationMs >= 40000))) {
+        const W = task.sabrMtResume
+            ? maxW
+            : Math.min(maxW, Math.max(2, Math.floor(approxDurationMs / 30000)));
+        return runSabrMultiThreadTask(task, masterController, W, approxDurationMs);
+    }
+    return runSabrSingleTask(task, masterController);
 }
 
 async function startDownload(task) {
@@ -2561,11 +3318,21 @@ function cleanupDB(taskId) {
             tx.oncomplete = () => resolve();
             tx.onerror    = () => resolve();
             tx.onabort    = () => resolve();
-            const keysToDelete = /:(v|a)$/.test(taskId)
+            const keysToDelete = /:(v|a)(:s\d+)?$|:s\d+$/.test(taskId)
                 ? [taskId]
                 : [taskId, `${taskId}:v`, `${taskId}:a`];
             for (const key of keysToDelete) {
                 store.delete(IDBKeyRange.bound([key, 0], [key, Infinity]));
+            }
+            if (!/:(v|a)(:s\d+)?$|:s\d+$/.test(taskId) && typeof store.openCursor === 'function') {
+                const cursorReq = store.openCursor(IDBKeyRange.bound([`${taskId}:`, 0], [`${taskId}:\uffff`, Infinity]));
+                cursorReq.onsuccess = (e) => {
+                    const cursor = e.target.result;
+                    if (cursor) {
+                        cursor.delete();
+                        cursor.continue();
+                    }
+                };
             }
         } catch (e) {
             resolve();
@@ -2754,6 +3521,9 @@ function handleAssemblyReport(msg) {
                 }
                 if (task.sabrResume) {
                     task.sabrResume = null;
+                }
+                if (task.sabrMtResume) {
+                    task.sabrMtResume = null;
                 }
                 saveState(true); broadcast(); processQueue();
                 addToHistory(task);
