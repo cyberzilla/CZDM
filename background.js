@@ -49,6 +49,8 @@ const potCache               = new Map();
 const sabrSessionCache       = new Map();
 const tabActiveVideo         = new Map();
 const playerJsCache          = new Map();
+const sabrDrainPromises      = new Map();
+const sabrHardAborters       = new Map();
 
 const bwThrottle = {
     nextSlot: 0,
@@ -207,7 +209,7 @@ async function restoreState() {
 }
 
 function sanitizeTaskForBroadcast(t) {
-    const { checkCompletion, handleError, blobUrl, ...dto } = t;
+    const { checkCompletion, handleError, blobUrl, sabrResume, ...dto } = t;
     return dto;
 }
 
@@ -1874,19 +1876,29 @@ async function ensureSabrPoToken(tabId, videoId, sabrUrl, signal) {
     throw err;
 }
 
-async function pipeSabrTrackToDB(stream, storageId, streamObj, task, signal) {
+async function pipeSabrTrackToDB(stream, storageId, streamObj, task, signal, opts = {}) {
     const reader = stream.getReader();
-    let streamPos = 0;
+    const allowDrain = opts.allowDrain || (() => false);
+    const onFirstWrite = opts.onFirstWrite || null;
+    let streamPos = opts.startPos || 0;
     let bytesInBuffer = 0;
     let chunksArray = [];
     let lastBroadcastTime = Date.now();
+    let wroteAny = false;
+
+    const markWriting = () => {
+        if (!wroteAny) {
+            wroteAny = true;
+            if (onFirstWrite) onFirstWrite();
+        }
+    };
 
     try {
         while (true) {
-            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+            if (signal.aborted && !allowDrain()) throw new DOMException('Aborted', 'AbortError');
             const { done, value } = await reader.read();
             if (done) break;
-            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+            if (signal.aborted && !allowDrain()) throw new DOMException('Aborted', 'AbortError');
 
             const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
             const len = chunk.byteLength;
@@ -1898,7 +1910,9 @@ async function pipeSabrTrackToDB(stream, storageId, streamObj, task, signal) {
                 }
                 chunksArray.push(chunk);
                 bytesInBuffer += len;
-                await bwThrottle.check(len, signal);
+                if (!signal.aborted) {
+                    await bwThrottle.check(len, signal);
+                }
             }
 
             if (Date.now() - lastBroadcastTime > 500) {
@@ -1907,6 +1921,7 @@ async function pipeSabrTrackToDB(stream, storageId, streamObj, task, signal) {
             }
 
             if (bytesInBuffer >= CHUNK_SIZE) {
+                markWriting();
                 await flushBufferToDB(storageId, chunksArray, bytesInBuffer, streamPos);
                 streamPos += bytesInBuffer;
                 chunksArray = [];
@@ -1916,15 +1931,20 @@ async function pipeSabrTrackToDB(stream, storageId, streamObj, task, signal) {
         }
 
         if (bytesInBuffer > 0) {
+            markWriting();
             await flushBufferToDB(storageId, chunksArray, bytesInBuffer, streamPos);
             streamPos += bytesInBuffer;
             chunksArray = [];
             bytesInBuffer = 0;
         }
         if (streamObj) {
-            streamObj.total = streamPos;
-            streamObj.complete = true;
+            streamObj.loaded = streamPos;
+            if (!signal.aborted) {
+                streamObj.total = streamPos;
+                streamObj.complete = true;
+            }
         }
+        return streamPos;
     } catch (err) {
         if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
         throw err;
@@ -1934,6 +1954,25 @@ async function pipeSabrTrackToDB(stream, storageId, streamObj, task, signal) {
             if (p && typeof p.catch === 'function') p.catch(() => {});
         } catch (e) {}
     }
+}
+
+function isValidSabrSnapshot(snap, isMux) {
+    if (!snap || !Array.isArray(snap.tracks)) return false;
+    if (snap.tracks.length < (isMux ? 2 : 1)) return false;
+    return snap.tracks.every(t =>
+        t && t.bufferedRangeSummary && Array.isArray(t.trackedSegments) && t.trackedSegments.length > 0
+    );
+}
+
+function hasValidSabrResume(task, cfg) {
+    const r = task.sabrResume;
+    if (!r) return false;
+    const isMux = task.type === 'yt_muxed';
+    if (!isValidSabrSnapshot(r.snapshot, isMux)) return false;
+    if (r.serverAbrStreamingUrl && r.serverAbrStreamingUrl !== cfg.serverAbrStreamingUrl) return false;
+    if (typeof r.audioPos !== 'number' || r.audioPos < 0) return false;
+    if (isMux && (typeof r.videoPos !== 'number' || r.videoPos < 0)) return false;
+    return true;
 }
 
 async function runSabrDownloadTask(task, masterController) {
@@ -1949,14 +1988,39 @@ async function runSabrDownloadTask(task, masterController) {
         throw err;
     }
 
+    const prevDrain = sabrDrainPromises.get(task.id);
+    if (prevDrain) {
+        await prevDrain.catch(() => {});
+    }
+    if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
     const session = await ensureSabrPoToken(cfg.tabId, cfg.videoId, cfg.serverAbrStreamingUrl, masterController.signal);
     if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
-    await cleanupDB(task.id);
-    task.loaded = 0;
-    task.prevLoaded = 0;
-    if (task.videoStream) { task.videoStream.loaded = 0; task.videoStream.total = 0; task.videoStream.complete = false; }
-    if (task.audioStream) { task.audioStream.loaded = 0; task.audioStream.total = 0; task.audioStream.complete = false; }
+    let drainResolve = null;
+    const drainPromise = new Promise(resolve => { drainResolve = resolve; });
+    sabrDrainPromises.set(task.id, drainPromise);
+
+    const isMux = task.type === 'yt_muxed';
+    const resume = hasValidSabrResume(task, cfg) ? task.sabrResume : null;
+    let startVideoPos = 0;
+    let startAudioPos = 0;
+
+    if (resume) {
+        startVideoPos = isMux ? (resume.videoPos || 0) : 0;
+        startAudioPos = resume.audioPos || 0;
+        task.loaded = isMux ? (startVideoPos + startAudioPos) : startAudioPos;
+        task.prevLoaded = task.loaded;
+        if (task.videoStream) { task.videoStream.loaded = startVideoPos; task.videoStream.complete = false; }
+        if (task.audioStream) { task.audioStream.loaded = startAudioPos; task.audioStream.complete = false; }
+    } else {
+        task.sabrResume = null;
+        await cleanupDB(task.id);
+        task.loaded = 0;
+        task.prevLoaded = 0;
+        if (task.videoStream) { task.videoStream.loaded = 0; task.videoStream.total = 0; task.videoStream.complete = false; }
+        if (task.audioStream) { task.audioStream.loaded = 0; task.audioStream.total = 0; task.audioStream.complete = false; }
+    }
 
     const sabrFormats = cfg.formats.map(f => CzdmSabr.buildSabrFormat(f));
     const clientInfo = session.clientInfo
@@ -1974,7 +2038,43 @@ async function runSabrDownloadTask(task, masterController) {
     });
 
     let fatalSabrError = null;
-    const onAbort = () => { sabr.abort().catch(() => {}); };
+    let pauseRequested = false;
+    let hardAborted = false;
+    let finishedCleanly = false;
+    let pauseSnapshot = null;
+    let pauseFallbackTimer = null;
+    let invalidatedOldResume = false;
+
+    const invalidateOldResumeOnce = () => {
+        if (!invalidatedOldResume) {
+            invalidatedOldResume = true;
+            if (task.sabrResume) {
+                task.sabrResume = null;
+                saveState(true);
+            }
+        }
+    };
+
+    const triggerHardAbort = () => {
+        hardAborted = true;
+        if (pauseFallbackTimer) {
+            clearTimeout(pauseFallbackTimer);
+            pauseFallbackTimer = null;
+        }
+        sabr.abort().catch(() => {});
+    };
+
+    const onAbort = () => {
+        if (task.status === 'paused' && tasks.has(task.id)) {
+            pauseRequested = true;
+            sabr.shouldStop = true;
+            pauseFallbackTimer = setTimeout(triggerHardAbort, 6000);
+        } else {
+            triggerHardAbort();
+        }
+    };
+
+    sabrHardAborters.set(task.id, triggerHardAbort);
     masterController.signal.addEventListener('abort', onAbort, { once: true });
 
     sabr.on('streamProtectionStatusUpdate', (sps) => {
@@ -1982,7 +2082,7 @@ async function runSabrDownloadTask(task, masterController) {
         if (sps && sps.status === 3 && !fatalSabrError) {
             fatalSabrError = new Error('YouTube stream protection rejected token — refresh YouTube tab, play briefly, and retry');
             fatalSabrError.fatalNoRetry = true;
-            sabr.abort().catch(() => {});
+            triggerHardAbort();
         }
     });
     sabr.on('error', (err) => {
@@ -1991,39 +2091,106 @@ async function runSabrDownloadTask(task, masterController) {
             fatalSabrError = err instanceof Error ? err : new Error(String(err || 'SABR stream error'));
         }
     });
+    sabr.on('finish', () => {
+        finishedCleanly = true;
+        if (pauseFallbackTimer) {
+            clearTimeout(pauseFallbackTimer);
+            pauseFallbackTimer = null;
+        }
+        if (pauseRequested && !hardAborted && sabr.trackCollection && sabr.runtime) {
+            try {
+                const rawSnap = {
+                    playerTimeMs: sabr.runtime.playerTimeMs,
+                    tracks: sabr.trackCollection.snapshot()
+                };
+                pauseSnapshot = JSON.parse(JSON.stringify(rawSnap));
+            } catch (e) {
+                pauseSnapshot = null;
+            }
+        }
+    });
 
     try {
-        const isMux = task.type === 'yt_muxed';
         const trackMode = (CzdmSabr.EnabledTrackTypes && isMux)
             ? CzdmSabr.EnabledTrackTypes.VIDEO_AND_AUDIO
             : (CzdmSabr.EnabledTrackTypes ? CzdmSabr.EnabledTrackTypes.AUDIO_ONLY : 1);
 
-        const started = sabr.start(isMux
+        const startOpts = isMux
             ? { videoFormat: cfg.videoItag, audioFormat: cfg.audioItag, enabledTrackTypes: trackMode }
-            : { audioFormat: cfg.audioItag, enabledTrackTypes: trackMode });
+            : { audioFormat: cfg.audioItag, enabledTrackTypes: trackMode };
+        if (resume) startOpts.snapshot = resume.snapshot;
+
+        const started = sabr.start(startOpts);
 
         task.isConnecting = false;
         saveState(true);
         broadcast();
 
+        const pipeOpts = (startPos) => ({
+            startPos,
+            allowDrain: () => pauseRequested && !hardAborted,
+            onFirstWrite: invalidateOldResumeOnce
+        });
+
+        let vPos = 0;
+        let aPos = 0;
         if (isMux) {
-            await Promise.all([
-                pipeSabrTrackToDB(started.videoStream, `${task.id}:v`, task.videoStream, task, masterController.signal),
-                pipeSabrTrackToDB(started.audioStream, `${task.id}:a`, task.audioStream, task, masterController.signal)
+            [vPos, aPos] = await Promise.all([
+                pipeSabrTrackToDB(started.videoStream, `${task.id}:v`, task.videoStream, task, masterController.signal, pipeOpts(startVideoPos)),
+                pipeSabrTrackToDB(started.audioStream, `${task.id}:a`, task.audioStream, task, masterController.signal, pipeOpts(startAudioPos))
             ]);
-            task.total = (task.videoStream?.total || 0) + (task.audioStream?.total || 0);
         } else {
-            await pipeSabrTrackToDB(started.audioStream, task.id, null, task, masterController.signal);
-            task.total = task.loaded;
+            aPos = await pipeSabrTrackToDB(started.audioStream, task.id, null, task, masterController.signal, pipeOpts(startAudioPos));
         }
+
+        if (pauseRequested && !hardAborted) {
+            if (isValidSabrSnapshot(pauseSnapshot, isMux)) {
+                const savedLoaded = isMux ? (vPos + aPos) : aPos;
+                task.sabrResume = {
+                    snapshot:              pauseSnapshot,
+                    videoPos:              isMux ? vPos : 0,
+                    audioPos:              aPos,
+                    loaded:                savedLoaded,
+                    total:                 task.total,
+                    serverAbrStreamingUrl: cfg.serverAbrStreamingUrl
+                };
+                task.loaded = savedLoaded;
+                task.prevLoaded = savedLoaded;
+                if (task.videoStream) task.videoStream.loaded = isMux ? vPos : 0;
+                if (task.audioStream) task.audioStream.loaded = aPos;
+            } else if (invalidatedOldResume) {
+                task.sabrResume = null;
+            }
+            saveState(true);
+            broadcast();
+            throw new DOMException('Aborted', 'AbortError');
+        }
+
+        if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
         if (fatalSabrError) throw fatalSabrError;
+        task.sabrResume = null;
+        task.total = isMux ? (vPos + aPos) : aPos;
+        task.loaded = task.total;
     } catch (err) {
         if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
         if (fatalSabrError) throw fatalSabrError;
         throw err;
     } finally {
+        if (pauseFallbackTimer) {
+            clearTimeout(pauseFallbackTimer);
+            pauseFallbackTimer = null;
+        }
         masterController.signal.removeEventListener('abort', onAbort);
-        sabr.abort().catch(() => {});
+        if (sabrHardAborters.get(task.id) === triggerHardAbort) {
+            sabrHardAborters.delete(task.id);
+        }
+        if (!finishedCleanly) {
+            sabr.abort().catch(() => {});
+        }
+        if (drainResolve) drainResolve();
+        if (sabrDrainPromises.get(task.id) === drainPromise) {
+            sabrDrainPromises.delete(task.id);
+        }
     }
 }
 
@@ -2407,6 +2574,10 @@ function cleanupDB(taskId) {
 }
 
 function cancelTask(id) {
+    if (sabrHardAborters.has(id)) {
+        sabrHardAborters.get(id)();
+        sabrHardAborters.delete(id);
+    }
     if (activeControllers.has(id)) {
         activeControllers.get(id).abort();
         activeControllers.delete(id);
@@ -2580,6 +2751,9 @@ function handleAssemblyReport(msg) {
                 }
                 if (task.sabrConfig) {
                     task.sabrConfig = null;
+                }
+                if (task.sabrResume) {
+                    task.sabrResume = null;
                 }
                 saveState(true); broadcast(); processQueue();
                 addToHistory(task);
