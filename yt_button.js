@@ -1,18 +1,54 @@
 (function () {
     'use strict';
 
-    const BTN_HOST_ID  = '__czdm_yt_btn_host__';
-    const MENU_HOST_ID = '__czdm_yt_menu_host__';
+    const BTN_HOST_ID   = '__czdm_yt_btn_host__';
+    const MENU_HOST_ID  = '__czdm_yt_menu_host__';
+    const MENU_ITEM_ATTR = 'data-czdm-menu-item';
     const YT_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com']);
+    const CARD_CONTAINER_SELECTOR = [
+        'yt-lockup-view-model',
+        'ytd-rich-item-renderer',
+        'ytd-rich-grid-media',
+        'ytd-video-renderer',
+        'ytd-compact-video-renderer',
+        'ytd-grid-video-renderer',
+        'ytd-playlist-video-renderer',
+        'ytd-playlist-panel-video-renderer',
+        'ytd-reel-item-renderer',
+        'ytm-shorts-lockup-view-model',
+        'ytm-shorts-lockup-view-model-v2',
+        'ytm-video-with-context-renderer',
+        'ytm-compact-video-renderer',
+        'ytm-playlist-video-renderer',
+        'ytm-rich-item-renderer',
+        'ytmusic-responsive-list-item-renderer',
+        'ytmusic-two-row-item-renderer'
+    ].join(', ');
+    const IGNORE_TRIGGER_ANCESTOR = '#masthead, ytd-masthead, ytd-topbar-menu-button-renderer, #movie_player';
+    const POPUP_ROOT_SELECTOR = 'tp-yt-iron-dropdown, ytd-menu-popup-renderer, yt-sheet-view-model, ytm-bottom-sheet-renderer, bottom-sheet-container, ytm-menu-popup-renderer';
 
-    let currentVideoId   = null;
-    let cachedResult     = null;
-    let isProbing        = false;
-    let isMenuOpen       = false;
-    let activeFilter     = 'all'; // 'all' | 'video' | 'audio'
-    let queuedIds        = new Set();
-    let mountScheduled   = false;
-    let currentLayout    = 'watch'; // 'watch' | 'shorts' | 'music'
+    let currentVideoId      = null;
+    let activeTargetVideoId = null;
+    let activeTargetTitle   = '';
+    let activeIsCardTarget  = false;
+    let cachedResult        = null;
+    let isProbing           = false;
+    let isMenuOpen          = false;
+    let activeFilter        = 'all'; // 'all' | 'video' | 'audio'
+    let queuedIds           = new Set();
+    let mountScheduled      = false;
+    let nativeMenuScheduled = false;
+    let currentLayout       = 'watch'; // 'watch' | 'shorts' | 'music'
+    let lastObservedHref    = location.href;
+
+    let menuAnchorEl        = null;
+    let menuAnchorRect      = null;
+    let menuAnchorMode      = 'watch'; // 'watch' | 'shorts' | 'music' | 'card-menu'
+
+    let pendingCardMenu     = null;
+    let lastNonVideoClickAt = 0;
+    const popupBindings     = new WeakMap();
+    const observedPopups    = new WeakSet();
 
     let btnHost = null;
     let btnShadow = null;
@@ -22,22 +58,29 @@
     let menuShadow = null;
     let menuPanel = null;
 
-    function getVideoId() {
+    function extractVideoIdFromUrl(rawUrl) {
+        if (!rawUrl || typeof rawUrl !== 'string') return null;
         try {
-            const u = new URL(location.href);
-            if (!YT_HOSTS.has(u.hostname.toLowerCase())) return null;
+            const u = new URL(rawUrl, location.origin);
+            const host = u.hostname.toLowerCase();
+            if (!YT_HOSTS.has(host) && host !== 'youtu.be') return null;
+            if (host === 'youtu.be') {
+                const seg = u.pathname.split('/').filter(Boolean)[0] || '';
+                return /^[a-zA-Z0-9_-]{6,20}$/.test(seg) ? seg : null;
+            }
             if (u.pathname === '/watch') {
                 const v = u.searchParams.get('v') || '';
                 return /^[a-zA-Z0-9_-]{6,20}$/.test(v) ? v : null;
             }
-            const shorts = u.pathname.match(/^\/shorts\/([a-zA-Z0-9_-]{6,20})(?:\/|$)/);
-            if (shorts) return shorts[1];
-            const embed = u.pathname.match(/^\/embed\/([a-zA-Z0-9_-]{6,20})(?:\/|$)/);
-            if (embed) return embed[1];
-            return null;
+            const segMatch = u.pathname.match(/^\/(?:shorts|embed|live)\/([a-zA-Z0-9_-]{6,20})(?:\/|$)/);
+            return segMatch ? segMatch[1] : null;
         } catch (e) {
             return null;
         }
+    }
+
+    function getVideoId() {
+        return extractVideoIdFromUrl(location.href);
     }
 
     function isYouTubeDark() {
@@ -119,13 +162,68 @@
         return svg;
     }
 
-    function createIconSvg(specs, size = 15) {
+    function createIconSvg(specs, size = 15, strokeWidth = 2) {
         const svg = svgEl('svg', {
             width: size, height: size, viewBox: '0 0 24 24', fill: 'none',
-            stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true'
+            stroke: 'currentColor', 'stroke-width': String(strokeWidth), 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true'
         });
         for (const [tag, attrs] of specs) svg.appendChild(svgEl(tag, attrs));
         return svg;
+    }
+
+    function createDownloadIconSvg(size = 20) {
+        return createIconSvg([
+            ['path', { d: 'M12 4v11' }],
+            ['polyline', { points: '7 10 12 15 17 10' }],
+            ['path', { d: 'M5 19h14' }]
+        ], size, 1.8);
+    }
+
+    function findSampleTonalButton(containerEl) {
+        const roots = [containerEl, containerEl && containerEl.closest('ytd-menu-renderer, #actions')].filter(Boolean);
+        for (const root of roots) {
+            const buttons = root.querySelectorAll('button.yt-spec-button-shape-next--tonal, yt-button-view-model button, ytd-button-renderer button');
+            for (const b of buttons) {
+                if (btnHost && btnHost.contains(b)) continue;
+                if (b.closest('segmented-like-dislike-button-view-model')) continue;
+                if (!isVisibleElement(b)) continue;
+                return b;
+            }
+        }
+        for (const root of roots) {
+            const segBtn = root.querySelector('segmented-like-dislike-button-view-model button.yt-spec-button-shape-next--tonal');
+            if (segBtn && isVisibleElement(segBtn)) return segBtn;
+        }
+        return null;
+    }
+
+    function syncToolbarButtonStyles(containerEl) {
+        if (!btnHost || !btnHost.isConnected) return;
+        const target = containerEl || btnHost.parentElement;
+        if (!target) return;
+
+        if (currentLayout !== 'shorts') {
+            const gapVal = parseFloat(getComputedStyle(target).columnGap || '0');
+            btnHost.style.marginLeft = (Number.isFinite(gapVal) && gapVal > 0) ? '0px' : '8px';
+        }
+
+        const sample = findSampleTonalButton(target);
+        if (!sample) return;
+        const cs = getComputedStyle(sample);
+        if (!sample.matches(':hover') && cs.backgroundColor && cs.backgroundColor !== 'transparent' && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') {
+            btnHost.style.setProperty('--cz-sampled-bg', cs.backgroundColor);
+        }
+        if (cs.color) {
+            btnHost.style.setProperty('--cz-sampled-text', cs.color);
+        }
+        const h = parseFloat(cs.height);
+        if (currentLayout !== 'shorts' && Number.isFinite(h) && h >= 30 && h <= 44) {
+            btnHost.style.setProperty('--cz-sampled-h', `${Math.round(h)}px`);
+            btnHost.style.setProperty('--cz-sampled-radius', `${Math.round(h / 2)}px`);
+        }
+        if (cs.fontFamily) btnHost.style.setProperty('--cz-sampled-font', cs.fontFamily);
+        if (currentLayout !== 'shorts' && cs.fontSize) btnHost.style.setProperty('--cz-sampled-size', cs.fontSize);
+        if (currentLayout !== 'shorts' && cs.fontWeight) btnHost.style.setProperty('--cz-sampled-weight', cs.fontWeight);
     }
 
     function buildButtonDom(layout) {
@@ -144,14 +242,16 @@
             :host {
                 --cz-bg: rgba(255, 255, 255, 0.1);
                 --cz-bg-hover: rgba(255, 255, 255, 0.2);
-                --cz-text: #f1f5f9;
-                --cz-border: rgba(56, 189, 248, 0.35);
+                --cz-bg-active: rgba(255, 255, 255, 0.27);
+                --cz-text: #f1f1f1;
+                --cz-focus: #3ea6ff;
             }
             :host(.light) {
                 --cz-bg: rgba(0, 0, 0, 0.05);
                 --cz-bg-hover: rgba(0, 0, 0, 0.1);
-                --cz-text: #0f172a;
-                --cz-border: rgba(59, 130, 246, 0.35);
+                --cz-bg-active: rgba(0, 0, 0, 0.16);
+                --cz-text: #0f0f0f;
+                --cz-focus: #065fd4;
             }
             .btn {
                 all: unset;
@@ -159,20 +259,21 @@
                 display: inline-flex;
                 align-items: center;
                 justify-content: center;
-                gap: 7px;
-                height: 36px;
-                padding: 0 13px 0 10px;
-                border-radius: 18px;
-                background: var(--cz-bg);
-                border: 1px solid var(--cz-border);
-                color: var(--cz-text);
-                font-family: Roboto, "Segoe UI", Arial, sans-serif;
-                font-size: 14px;
-                font-weight: 500;
+                gap: 6px;
+                height: var(--cz-sampled-h, 36px);
+                padding: 0 12px;
+                border: none;
+                border-radius: var(--cz-sampled-radius, 18px);
+                background: var(--cz-sampled-bg, var(--yt-spec-badge-chip-background, var(--cz-bg)));
+                color: var(--cz-sampled-text, var(--yt-spec-text-primary, var(--cz-text)));
+                font-family: var(--cz-sampled-font, "Roboto", "Arial", sans-serif);
+                font-size: var(--cz-sampled-size, 14px);
+                font-weight: var(--cz-sampled-weight, 500);
                 line-height: 1;
                 cursor: pointer;
                 white-space: nowrap;
-                transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+                user-select: none;
+                transition: background-color 0.12s ease;
             }
             .btn.shorts {
                 flex-direction: column;
@@ -181,23 +282,19 @@
                 padding: 0;
                 border-radius: 50%;
             }
-            .btn:hover {
-                background: var(--cz-bg-hover);
-                border-color: #38BDF8;
+            .btn:hover,
+            .btn[aria-expanded="true"] {
+                background: var(--yt-spec-button-chip-background-hover, var(--cz-bg-hover));
             }
             .btn:active {
-                transform: scale(0.97);
+                background: var(--cz-bg-active);
             }
             .btn:focus-visible {
-                outline: 2px solid #38BDF8;
+                outline: 2px solid var(--cz-focus);
                 outline-offset: 2px;
             }
-            .btn[aria-expanded="true"] {
-                border-color: #38BDF8;
-                background: var(--cz-bg-hover);
-            }
             .caret {
-                opacity: 0.78;
+                opacity: 0.9;
                 transition: transform 0.15s ease;
             }
             .btn[aria-expanded="true"] .caret {
@@ -205,11 +302,14 @@
             }
             .shorts-cap {
                 margin-top: 4px;
-                font-family: Roboto, "Segoe UI", Arial, sans-serif;
+                font-family: "Roboto", "Arial", sans-serif;
                 font-size: 12px;
                 font-weight: 500;
-                color: var(--cz-text);
+                color: var(--yt-spec-text-primary, var(--cz-text));
                 text-align: center;
+            }
+            @media (prefers-reduced-motion: reduce) {
+                .btn, .caret { transition: none; }
             }
         `;
         shadow.appendChild(styleEl);
@@ -221,11 +321,11 @@
         btn.setAttribute('aria-haspopup', 'menu');
         btn.setAttribute('aria-expanded', 'false');
 
-        btn.appendChild(createBrandSvg(layout === 'shorts' ? 22 : 18));
+        btn.appendChild(createDownloadIconSvg(layout === 'shorts' ? 24 : 20));
         if (layout !== 'shorts') {
             const label = document.createElement('span');
             label.textContent = 'CzDM';
-            const caret = createIconSvg([['polyline', { points: '6 9 12 15 18 9' }]], 14);
+            const caret = createIconSvg([['polyline', { points: '6 9 12 15 18 9' }]], 14, 1.8);
             caret.classList.add('caret');
             btn.appendChild(label);
             btn.appendChild(caret);
@@ -234,8 +334,18 @@
         btn.addEventListener('click', (e) => {
             e.preventDefault();
             e.stopPropagation();
-            if (isMenuOpen) closeMenu();
-            else openMenu();
+            if (isMenuOpen && menuAnchorMode !== 'card-menu') {
+                closeMenu(false);
+            } else {
+                const vid = getVideoId();
+                if (!vid) return;
+                openMenuForVideo({
+                    videoId:    vid,
+                    title:      getActiveWatchTitle(),
+                    anchorEl:   btn,
+                    anchorMode: layout
+                });
+            }
         });
 
         shadow.appendChild(btn);
@@ -289,8 +399,8 @@
                 --m-pill: #f1f5f9;
                 --m-pill-active: #2563eb;
                 --m-accent: #2563eb;
-                --m-success: #059669;
-                --m-warn-bg: rgba(245, 158, 11, 0.12);
+                --m-success: #047857;
+                --m-warn-bg: #fef3c7;
                 --m-warn-text: #b45309;
             }
             .panel {
@@ -478,6 +588,11 @@
                 cursor: pointer;
             }
             .retry-btn:hover { background: #1d4ed8; }
+            .retry-btn:focus-visible { outline: 2px solid var(--m-accent); outline-offset: 2px; }
+            @media (prefers-reduced-motion: reduce) {
+                .icon-btn, .tab, .row { transition: none; }
+                .spinner { animation: none; border-top-color: var(--m-accent); }
+            }
         `;
         shadow.appendChild(styleEl);
 
@@ -498,18 +613,42 @@
         const light = !isYouTubeDark();
         if (btnHost) btnHost.classList.toggle('light', light);
         if (menuHost) menuHost.classList.toggle('light', light);
+        document.querySelectorAll(`[${MENU_ITEM_ATTR}]`).forEach((el) => {
+            el.classList.toggle('light', light);
+        });
+    }
+
+    function getActiveWatchTitle() {
+        const titleEl = document.querySelector(
+            'ytd-watch-metadata h1 yt-formatted-string, ytd-watch-metadata h1, #above-the-fold #title h1, ytd-reel-video-renderer[is-active] h2'
+        );
+        const text = titleEl ? (titleEl.textContent || '').trim() : '';
+        if (text) return text;
+        if (typeof document !== 'undefined' && document.title) {
+            return document.title.replace(/\s*-\s*YouTube$/, '').trim();
+        }
+        return '';
     }
 
     function positionMenu() {
-        if (!isMenuOpen || !btnEl || !menuPanel) return;
-        const rect = btnEl.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0 || rect.bottom < 0 || rect.top > window.innerHeight) {
+        if (!isMenuOpen || !menuPanel) return;
+        let rect = null;
+        if (menuAnchorEl && isVisibleElement(menuAnchorEl)) {
+            rect = menuAnchorEl.getBoundingClientRect();
+        } else if (menuAnchorMode === 'card-menu' && menuAnchorRect) {
+            rect = menuAnchorRect;
+        }
+        if (!rect || rect.width === 0 || rect.height === 0 || rect.bottom < 0 || rect.top > window.innerHeight) {
             closeMenu(false);
             return;
         }
         const menuW = Math.min(344, window.innerWidth - 24);
         let left = rect.left;
-        if (currentLayout === 'shorts') left = rect.left - menuW - 10;
+        if (menuAnchorMode === 'shorts') {
+            left = rect.left - menuW - 10;
+        } else if (menuAnchorMode === 'card-menu' && (rect.left + menuW > window.innerWidth - 12)) {
+            left = rect.right - menuW;
+        }
         if (left + menuW > window.innerWidth - 12) left = window.innerWidth - menuW - 12;
         if (left < 12) left = 12;
 
@@ -554,7 +693,7 @@
     }
 
     async function fetchStreams(force = false) {
-        const vid = getVideoId();
+        const vid = activeTargetVideoId || getVideoId();
         if (!vid) return;
         if (!force && cachedResult && cachedResult.videoId === vid && cachedResult.ok) {
             renderMenu();
@@ -562,21 +701,29 @@
         }
         isProbing = true;
         renderMenu();
-        const res = await sendMsg({ action: 'yt_inline_probe', videoId: vid });
-        if (getVideoId() !== vid) return;
+        const res = await sendMsg({
+            action:       'yt_inline_probe',
+            videoId:      vid,
+            isCardTarget: activeIsCardTarget
+        });
+        if ((activeTargetVideoId || getVideoId()) !== vid) return;
         isProbing = false;
         cachedResult = res;
         renderMenu();
     }
 
     async function handleSelectItem(item, statusTagEl) {
-        const vid = (cachedResult && cachedResult.videoId) || getVideoId();
+        const vid = (cachedResult && cachedResult.videoId) || activeTargetVideoId || getVideoId();
         if (!vid || !item) return;
 
         statusTagEl.textContent = 'Adding…';
         let res = await sendMsg({ action: 'yt_inline_download', videoId: vid, itemId: item.id });
         if (res && res.expired) {
-            const refreshed = await sendMsg({ action: 'yt_inline_probe', videoId: vid });
+            const refreshed = await sendMsg({
+                action:       'yt_inline_probe',
+                videoId:      vid,
+                isCardTarget: activeIsCardTarget
+            });
             if (refreshed && refreshed.ok) {
                 cachedResult = refreshed;
                 res = await sendMsg({ action: 'yt_inline_download', videoId: refreshed.videoId, itemId: item.id });
@@ -609,7 +756,7 @@
         info.className = 'hdr-info';
         const titleEl = document.createElement('div');
         titleEl.className = 'hdr-title';
-        titleEl.textContent = (cachedResult && cachedResult.title) || 'Download with CzDM';
+        titleEl.textContent = (cachedResult && cachedResult.title) || activeTargetTitle || 'Download with CzDM';
         const subEl = document.createElement('div');
         subEl.className = 'hdr-sub';
         if (isProbing) {
@@ -786,10 +933,26 @@
         positionMenu();
     }
 
-    function openMenu() {
+    function openMenuForVideo({ videoId, title, anchorEl, fallbackRect, anchorMode }) {
+        if (!videoId) return;
+        if (videoId !== activeTargetVideoId) {
+            cachedResult = null;
+            isProbing = false;
+            queuedIds.clear();
+            activeFilter = 'all';
+        }
+        activeTargetVideoId = videoId;
+        activeTargetTitle = title || '';
+        activeIsCardTarget = anchorMode === 'card-menu';
+        menuAnchorEl = anchorEl || null;
+        menuAnchorRect = fallbackRect || null;
+        menuAnchorMode = anchorMode || 'watch';
+
         const panel = ensureMenuHost();
         isMenuOpen = true;
-        if (btnEl) btnEl.setAttribute('aria-expanded', 'true');
+        if (btnEl) {
+            btnEl.setAttribute('aria-expanded', activeIsCardTarget ? 'false' : 'true');
+        }
         panel.classList.add('open');
         fetchStreams(false);
     }
@@ -798,13 +961,21 @@
         isMenuOpen = false;
         if (btnEl) {
             btnEl.setAttribute('aria-expanded', 'false');
-            if (restoreFocus) btnEl.focus();
+        }
+        if (restoreFocus) {
+            if (menuAnchorEl && menuAnchorEl.isConnected && isVisibleElement(menuAnchorEl)) {
+                menuAnchorEl.focus();
+            } else if (btnEl && btnEl.isConnected) {
+                btnEl.focus();
+            }
         }
         if (menuPanel) menuPanel.classList.remove('open');
     }
 
-    function removeInjectedButton() {
-        closeMenu(false);
+    function removeInjectedButton(preserveCardMenu = false) {
+        if (!preserveCardMenu || menuAnchorMode !== 'card-menu') {
+            closeMenu(false);
+        }
         if (btnHost && btnHost.parentNode) btnHost.parentNode.removeChild(btnHost);
         const stray = document.getElementById(BTN_HOST_ID);
         if (stray && stray.parentNode) stray.parentNode.removeChild(stray);
@@ -814,18 +985,27 @@
     }
 
     function ensureMounted() {
-        const vid = getVideoId();
-        if (vid !== currentVideoId) {
-            currentVideoId = vid;
-            cachedResult = null;
-            isProbing = false;
-            queuedIds.clear();
-            activeFilter = 'all';
+        const navChanged = location.href !== lastObservedHref;
+        if (navChanged) {
+            lastObservedHref = location.href;
+            pendingCardMenu = null;
             closeMenu(false);
         }
 
+        const vid = getVideoId();
+        if (vid !== currentVideoId) {
+            currentVideoId = vid;
+            if (!activeIsCardTarget || navChanged) {
+                cachedResult = null;
+                isProbing = false;
+                queuedIds.clear();
+                activeFilter = 'all';
+                closeMenu(false);
+            }
+        }
+
         if (!vid) {
-            removeInjectedButton();
+            removeInjectedButton(true);
             return;
         }
 
@@ -834,12 +1014,16 @@
 
         if (btnHost && btnHost.isConnected && btnHost.parentElement === target.el && currentLayout === target.layout && isVisibleElement(btnHost)) {
             syncThemeClasses();
+            syncToolbarButtonStyles(target.el);
             return;
         }
 
-        removeInjectedButton();
+        removeInjectedButton(true);
         const host = buildButtonDom(target.layout);
         target.el.appendChild(host);
+        syncToolbarButtonStyles(target.el);
+        requestAnimationFrame(() => syncToolbarButtonStyles(target.el));
+        setTimeout(() => syncToolbarButtonStyles(target.el), 300);
     }
 
     function scheduleMount() {
@@ -851,43 +1035,483 @@
         });
     }
 
-    // Outside-click & keyboard dismissal
+    function extractCardTitle(cardEl) {
+        if (!cardEl) return '';
+        const titleEl = cardEl.querySelector(
+            '#video-title, #video-title-link, .yt-lockup-metadata-view-model__title, h3 a, h3, a[title]'
+        );
+        if (!titleEl) return '';
+        const raw = (titleEl.textContent || titleEl.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+        return raw.length > 140 ? raw.slice(0, 140).trim() : raw;
+    }
+
+    function findCardRootFromTrigger(triggerEl) {
+        const matched = triggerEl.closest(CARD_CONTAINER_SELECTOR);
+        if (matched) return matched;
+
+        let cur = triggerEl.parentElement;
+        for (let depth = 0; depth < 10 && cur; depth++) {
+            if (cur.matches('ytd-app, ytd-browse, ytd-search, ytd-watch-flexy, main, body, html')) break;
+            const links = cur.querySelectorAll('a[href]');
+            const vids = new Set();
+            for (const a of links) {
+                const v = extractVideoIdFromUrl(a.getAttribute('href') || a.href);
+                if (v) vids.add(v);
+                if (vids.size > 1) break;
+            }
+            if (vids.size === 1) return cur;
+            cur = cur.parentElement;
+        }
+        return null;
+    }
+
+    function findCardContextFromTrigger(triggerEl) {
+        if (!triggerEl || !triggerEl.isConnected) return null;
+        if (triggerEl.closest(IGNORE_TRIGGER_ANCESTOR)) return null;
+
+        const card = findCardRootFromTrigger(triggerEl);
+        if (card) {
+            const links = card.querySelectorAll(
+                'a#video-title-link[href], a#video-title[href], a.yt-lockup-metadata-view-model__title[href], a#thumbnail[href], a[href]'
+            );
+            for (const a of links) {
+                const vid = extractVideoIdFromUrl(a.getAttribute('href') || a.href);
+                if (vid) {
+                    return {
+                        videoId: vid,
+                        title:   extractCardTitle(card),
+                        triggerEl
+                    };
+                }
+            }
+            return null;
+        }
+
+        if (triggerEl.closest('ytd-watch-metadata #actions, #above-the-fold #actions')) {
+            const vid = getVideoId();
+            if (vid) {
+                return {
+                    videoId: vid,
+                    title:   getActiveWatchTitle(),
+                    triggerEl
+                };
+            }
+        }
+        return null;
+    }
+
+    function getFirstInteractiveInPath(path) {
+        for (const node of path) {
+            if (!(node instanceof Element)) continue;
+            if (node.matches('a[href]')) return { kind: 'link', el: node };
+            if (node.matches('button, [role="button"], yt-icon-button, button-view-model')) {
+                return { kind: 'button', el: node };
+            }
+        }
+        return null;
+    }
+
+    function captureMenuTrigger(e) {
+        if (e.type === 'keydown' && e.key !== 'Enter' && e.key !== ' ') return;
+        const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+        for (const node of path) {
+            if (!(node instanceof Element)) continue;
+            if (node === btnHost || node === menuHost || node.hasAttribute(MENU_ITEM_ATTR)) return;
+            if (node.matches(POPUP_ROOT_SELECTOR)) return;
+        }
+
+        const hit = getFirstInteractiveInPath(path);
+        if (!hit || hit.kind !== 'button') {
+            if (e.type === 'pointerdown' || e.type === 'click') {
+                pendingCardMenu = null;
+                lastNonVideoClickAt = Date.now();
+                scheduleNativeMenuSync();
+            }
+            return;
+        }
+
+        const ctx = findCardContextFromTrigger(hit.el);
+        if (ctx) {
+            pendingCardMenu = { ...ctx, timestamp: Date.now() };
+            scheduleNativeMenuSync();
+            setTimeout(scheduleNativeMenuSync, 50);
+            setTimeout(scheduleNativeMenuSync, 160);
+        } else {
+            pendingCardMenu = null;
+            lastNonVideoClickAt = Date.now();
+            scheduleNativeMenuSync();
+        }
+    }
+
+    function isPopupVisible(popupEl) {
+        if (!popupEl || !popupEl.isConnected) return false;
+        if (popupEl.getAttribute('aria-hidden') === 'true') return false;
+        const cs = getComputedStyle(popupEl);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+        return isVisibleElement(popupEl);
+    }
+
+    function findMenuListInPopup(popupEl) {
+        if (!popupEl || popupEl.querySelector('ytd-multi-page-menu-renderer')) return null;
+        const list = popupEl.querySelector(
+            'ytd-menu-popup-renderer tp-yt-paper-listbox#items, ytd-menu-popup-renderer #items, yt-sheet-view-model yt-list-view-model, yt-sheet-view-model [role="menu"], yt-sheet-view-model [role="listbox"], ytm-menu-popup-renderer'
+        );
+        if (list) return list;
+        if (popupEl.matches('ytm-menu-popup-renderer')) return popupEl;
+        return popupEl.querySelector('yt-list-view-model');
+    }
+
+    function getNativeMenuItems(listEl) {
+        const items = [];
+        for (const child of listEl.children) {
+            if (!(child instanceof Element)) continue;
+            if (child.hasAttribute(MENU_ITEM_ATTR)) continue;
+            const tag = child.tagName;
+            if (tag === 'TEMPLATE' || tag === 'DOM-REPEAT' || tag === 'STYLE' || tag === 'HR' || tag === 'YTD-MENU-DIVIDER-RENDERER') continue;
+            if (child.getAttribute('role') === 'separator') continue;
+            const r = child.getBoundingClientRect();
+            if (r.width <= 0 || r.height < 20) continue;
+            items.push(child);
+        }
+        return items;
+    }
+
+    function clearInjectedMenuItem(containerEl) {
+        if (!containerEl) return;
+        containerEl.querySelectorAll(`[${MENU_ITEM_ATTR}]`).forEach((el) => el.remove());
+    }
+
+    function findMenuInsertionPoint(nativeItems) {
+        for (const item of nativeItems) {
+            const label = (item.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (item.tagName === 'YTD-MENU-SERVICE-ITEM-DOWNLOAD-RENDERER'
+                || label === 'download'
+                || label === 'unduh'
+                || /^download\b/.test(label)) {
+                return { refNode: item, where: 'after' };
+            }
+        }
+        for (const item of nativeItems) {
+            const label = (item.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (/^(share|bagikan|compartir|partager|teilen|bagikan video)$/.test(label)) {
+                return { refNode: item, where: 'before' };
+            }
+        }
+        const idx = Math.min(2, nativeItems.length - 1);
+        return { refNode: nativeItems[idx], where: 'after' };
+    }
+
+    function syncInjectedMenuItemStyles(itemHost, sampleItem) {
+        if (!itemHost || !sampleItem) return;
+        const rowEl = sampleItem.matches('tp-yt-paper-item, button, a, [role="menuitem"], [role="option"]')
+            ? sampleItem
+            : (sampleItem.querySelector('tp-yt-paper-item, button, a, .yt-list-item-view-model__button-or-anchor, .yt-list-item-view-model__container, [role="menuitem"], [role="option"]') || sampleItem);
+
+        const rowRect = rowEl.getBoundingClientRect();
+        const iconEl = rowEl.querySelector('yt-icon, .yt-list-item-view-model__leading-icon, svg') || sampleItem.querySelector('yt-icon, svg');
+        const textEl = rowEl.querySelector('yt-formatted-string, .yt-list-item-view-model__title, span') || rowEl;
+
+        if (rowRect.height >= 30 && rowRect.height <= 60) {
+            itemHost.style.setProperty('--czm-h', `${Math.round(rowRect.height)}px`);
+        }
+        if (iconEl) {
+            const iconRect = iconEl.getBoundingClientRect();
+            const textRect = textEl.getBoundingClientRect();
+            if (iconRect.width >= 16 && iconRect.width <= 36) {
+                itemHost.style.setProperty('--czm-icon-box', `${Math.round(iconRect.width)}px`);
+            }
+            const padLeft = Math.round(iconRect.left - rowRect.left);
+            if (padLeft >= 8 && padLeft <= 32) {
+                itemHost.style.setProperty('--czm-pad-left', `${padLeft}px`);
+            }
+            const gap = Math.round(textRect.left - iconRect.right);
+            if (gap >= 8 && gap <= 32) {
+                itemHost.style.setProperty('--czm-gap', `${gap}px`);
+            }
+        }
+
+        const rcs = getComputedStyle(rowEl);
+        if (rcs.paddingRight) itemHost.style.setProperty('--czm-pad-right', rcs.paddingRight);
+
+        const tcs = getComputedStyle(textEl);
+        if (tcs.fontFamily) itemHost.style.setProperty('--czm-font', tcs.fontFamily);
+        if (tcs.fontSize) itemHost.style.setProperty('--czm-size', tcs.fontSize);
+        if (tcs.fontWeight) itemHost.style.setProperty('--czm-weight', tcs.fontWeight);
+        if (tcs.color) itemHost.style.setProperty('--czm-color', tcs.color);
+    }
+
+    function dismissNativePopup(popupEl) {
+        try {
+            const escOpts = {
+                key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true, composed: true
+            };
+            if (popupEl) popupEl.dispatchEvent(new KeyboardEvent('keydown', escOpts));
+            document.dispatchEvent(new KeyboardEvent('keydown', escOpts));
+            window.dispatchEvent(new KeyboardEvent('keydown', escOpts));
+        } catch (e) {}
+
+        if (popupEl && isPopupVisible(popupEl)) {
+            const backdrop = document.querySelector('tp-yt-iron-backdrop[opened], tp-yt-iron-backdrop, .yt-backdrop');
+            if (backdrop && isVisibleElement(backdrop)) {
+                backdrop.click();
+            }
+        }
+    }
+
+    function createNativeMenuItem(popupEl) {
+        const host = document.createElement('div');
+        host.setAttribute(MENU_ITEM_ATTR, '1');
+        host.style.cssText = 'all: initial; display: block; width: 100%;';
+        host.classList.toggle('light', !isYouTubeDark());
+
+        const shadow = host.attachShadow({ mode: 'closed' });
+        const styleEl = document.createElement('style');
+        styleEl.textContent = `
+            :host {
+                --czm-h: 36px;
+                --czm-pad-left: 16px;
+                --czm-pad-right: 16px;
+                --czm-icon-box: 24px;
+                --czm-gap: 16px;
+                --czm-font: "Roboto", "Arial", sans-serif;
+                --czm-size: 14px;
+                --czm-weight: 400;
+                --czm-color: #f1f1f1;
+                --czm-hover: rgba(255, 255, 255, 0.1);
+                --czm-active: rgba(255, 255, 255, 0.18);
+                --czm-focus: #3ea6ff;
+            }
+            :host(.light) {
+                --czm-color: #0f0f0f;
+                --czm-hover: rgba(0, 0, 0, 0.05);
+                --czm-active: rgba(0, 0, 0, 0.1);
+                --czm-focus: #065fd4;
+            }
+            .menu-row {
+                all: unset;
+                box-sizing: border-box;
+                display: flex;
+                align-items: center;
+                gap: var(--czm-gap);
+                width: 100%;
+                min-height: var(--czm-h);
+                padding: 0 var(--czm-pad-right) 0 var(--czm-pad-left);
+                color: var(--czm-color);
+                font-family: var(--czm-font);
+                font-size: var(--czm-size);
+                font-weight: var(--czm-weight);
+                line-height: 20px;
+                cursor: pointer;
+                text-align: left;
+                user-select: none;
+                white-space: nowrap;
+                transition: background-color 0.1s ease;
+            }
+            .menu-row:hover {
+                background: var(--czm-hover);
+            }
+            .menu-row:active {
+                background: var(--czm-active);
+            }
+            .menu-row:focus-visible {
+                outline: 2px solid var(--czm-focus);
+                outline-offset: -2px;
+            }
+            .icon-slot {
+                width: var(--czm-icon-box);
+                height: var(--czm-icon-box);
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                flex-shrink: 0;
+            }
+            .label {
+                flex: 1;
+                min-width: 0;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+            @media (prefers-reduced-motion: reduce) {
+                .menu-row { transition: none; }
+            }
+        `;
+        shadow.appendChild(styleEl);
+
+        const rowBtn = document.createElement('button');
+        rowBtn.type = 'button';
+        rowBtn.className = 'menu-row';
+        rowBtn.setAttribute('role', 'menuitem');
+
+        const iconSlot = document.createElement('span');
+        iconSlot.className = 'icon-slot';
+        iconSlot.appendChild(createBrandSvg(18));
+
+        const label = document.createElement('span');
+        label.className = 'label';
+        label.textContent = 'Download with CzDM';
+
+        rowBtn.appendChild(iconSlot);
+        rowBtn.appendChild(label);
+        shadow.appendChild(rowBtn);
+
+        rowBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const payload = host._czdmBinding;
+            if (!payload || !payload.videoId) return;
+            const fallbackRect = host.getBoundingClientRect();
+            const anchorEl = (payload.triggerEl && isVisibleElement(payload.triggerEl))
+                ? payload.triggerEl
+                : null;
+            dismissNativePopup(host._czdmPopupEl || popupEl);
+            openMenuForVideo({
+                videoId:    payload.videoId,
+                title:      payload.title,
+                anchorEl,
+                fallbackRect,
+                anchorMode: 'card-menu'
+            });
+        });
+
+        return host;
+    }
+
+    function observePopupAttributes(popupEl) {
+        if (!popupEl || observedPopups.has(popupEl)) return;
+        observedPopups.add(popupEl);
+        const obs = new MutationObserver(() => scheduleNativeMenuSync());
+        obs.observe(popupEl, {
+            attributes:      true,
+            attributeFilter: ['style', 'aria-hidden', 'opened', 'class']
+        });
+    }
+
+    function syncNativeMenus() {
+        const popups = document.querySelectorAll(
+            'tp-yt-iron-dropdown, ytm-bottom-sheet-renderer, bottom-sheet-container, ytm-menu-popup-renderer'
+        );
+        const light = !isYouTubeDark();
+
+        popups.forEach((popupEl) => {
+            observePopupAttributes(popupEl);
+            const listEl = findMenuListInPopup(popupEl);
+
+            if (!isPopupVisible(popupEl)) {
+                if (listEl) popupBindings.delete(listEl);
+                clearInjectedMenuItem(popupEl);
+                return;
+            }
+            if (!listEl) {
+                clearInjectedMenuItem(popupEl);
+                return;
+            }
+
+            if (pendingCardMenu && (Date.now() - pendingCardMenu.timestamp < 2500)) {
+                popupBindings.set(listEl, { ...pendingCardMenu, boundAt: Date.now() });
+                pendingCardMenu = null;
+            }
+
+            const binding = popupBindings.get(listEl);
+            if (!binding || lastNonVideoClickAt > binding.boundAt) {
+                popupBindings.delete(listEl);
+                clearInjectedMenuItem(listEl);
+                return;
+            }
+
+            const nativeItems = getNativeMenuItems(listEl);
+            if (nativeItems.length === 0) return;
+
+            const insertion = findMenuInsertionPoint(nativeItems);
+            let itemHost = listEl.querySelector(`:scope > [${MENU_ITEM_ATTR}]`);
+            if (!itemHost) {
+                itemHost = createNativeMenuItem(popupEl);
+            }
+            itemHost.classList.toggle('light', light);
+            itemHost._czdmBinding = binding;
+            itemHost._czdmPopupEl = popupEl;
+
+            const expectedRef = insertion.refNode;
+            if (insertion.where === 'after') {
+                if (expectedRef.nextElementSibling !== itemHost) {
+                    expectedRef.insertAdjacentElement('afterend', itemHost);
+                }
+            } else if (expectedRef.previousElementSibling !== itemHost) {
+                expectedRef.insertAdjacentElement('beforebegin', itemHost);
+            }
+
+            const sampleItem = nativeItems.find((it) => (it.textContent || '').trim().length > 0) || nativeItems[0];
+            syncInjectedMenuItemStyles(itemHost, sampleItem);
+        });
+    }
+
+    function scheduleNativeMenuSync() {
+        if (nativeMenuScheduled) return;
+        nativeMenuScheduled = true;
+        requestAnimationFrame(() => {
+            nativeMenuScheduled = false;
+            syncNativeMenus();
+        });
+    }
+
+    // Card menu trigger capture & outside-click / keyboard dismissal
     document.addEventListener('pointerdown', (e) => {
+        captureMenuTrigger(e);
         if (!isMenuOpen) return;
         const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
         if ((btnHost && path.includes(btnHost)) || (menuHost && path.includes(menuHost))) return;
         if (e.target === btnHost || e.target === menuHost) return;
+        for (const node of path) {
+            if (node instanceof Element && node.hasAttribute(MENU_ITEM_ATTR)) return;
+        }
         closeMenu(false);
     }, true);
+
+    document.addEventListener('click', captureMenuTrigger, true);
 
     document.addEventListener('keydown', (e) => {
         if (isMenuOpen && e.key === 'Escape') {
             e.preventDefault();
             closeMenu(true);
+            return;
         }
+        captureMenuTrigger(e);
     }, true);
 
     window.addEventListener('resize', () => { if (isMenuOpen) positionMenu(); }, { passive: true });
     window.addEventListener('scroll', () => { if (isMenuOpen) positionMenu(); }, { passive: true });
 
     // YouTube SPA & Theme observers
-    window.addEventListener('yt-navigate-finish', scheduleMount);
+    window.addEventListener('yt-navigate-finish', () => {
+        scheduleMount();
+        scheduleNativeMenuSync();
+    });
     window.addEventListener('yt-page-data-updated', scheduleMount);
     window.addEventListener('popstate', scheduleMount);
 
-    const domObserver = new MutationObserver(() => {
+    const domObserver = new MutationObserver((mutations) => {
         const vid = getVideoId();
         if (vid && (!btnHost || !btnHost.isConnected)) {
             scheduleMount();
         } else if (!vid && btnHost && btnHost.isConnected) {
             scheduleMount();
         }
+        for (const m of mutations) {
+            const t = m.target;
+            if (t instanceof Element && (t.closest('ytd-popup-container, tp-yt-iron-dropdown, ytm-bottom-sheet-renderer, bottom-sheet-container, ytm-menu-popup-renderer')
+                || t.matches('ytd-app, body'))) {
+                scheduleNativeMenuSync();
+                break;
+            }
+        }
     });
     if (document.body || document.documentElement) {
         domObserver.observe(document.body || document.documentElement, { childList: true, subtree: true });
     }
 
-    const themeObserver = new MutationObserver(syncThemeClasses);
+    const themeObserver = new MutationObserver(() => {
+        syncThemeClasses();
+        syncToolbarButtonStyles();
+    });
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['dark'] });
 
     // Initial mount + brief Polymer hydration fallback check

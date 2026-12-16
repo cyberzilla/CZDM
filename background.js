@@ -926,6 +926,24 @@ async function handleYtInlineProbe(msg, sender, sendResponse) {
         return;
     }
 
+    const requestedVideoId = typeof msg.videoId === 'string' && /^[a-zA-Z0-9_-]{6,20}$/.test(msg.videoId)
+        ? msg.videoId
+        : null;
+    if (requestedVideoId) {
+        await chrome.scripting.executeScript({
+            target: { tabId },
+            world:  'MAIN',
+            func:   (vid) => { window.__czdmTargetVideoId = vid; },
+            args:   [requestedVideoId]
+        });
+    } else {
+        await chrome.scripting.executeScript({
+            target: { tabId },
+            world:  'MAIN',
+            func:   () => { delete window.__czdmTargetVideoId; }
+        });
+    }
+
     const results = await chrome.scripting.executeScript({
         target: { tabId },
         world:  'MAIN',
@@ -938,7 +956,7 @@ async function handleYtInlineProbe(msg, sender, sendResponse) {
     }
 
     const res = await new Promise((resolve) => {
-        handleResolveYtStreams({ tabId, probeData }, resolve);
+        handleResolveYtStreams({ tabId, probeData, isCardTarget: !!msg.isCardTarget }, resolve);
     });
     if (!res || !res.ok) {
         sendResponse({ ok: false, error: (res && res.error) ? res.error : 'Could not resolve streams' });
@@ -1468,13 +1486,19 @@ async function handleResolveYtStreams(msg, sendResponse) {
     }
 
     let activeProbe = probeData;
-    if (typeof msg.tabId === 'number' && msg.tabId >= 0 && activeProbe.videoId) {
+    if (typeof msg.tabId === 'number' && msg.tabId >= 0 && activeProbe.videoId
+        && (!msg.isCardTarget || activeProbe.fromActivePlayer)) {
         setLruCacheEntry(tabActiveVideo, msg.tabId, activeProbe.videoId, 50);
     }
     let paired = CzdmYtCipher.pairYouTubeFormats(activeProbe);
     let items = paired.items || [];
 
-    if (!items.some(i => i.kind === 'muxed') && activeProbe.videoId) {
+    const hasDirectMuxed = items.some(i => i.kind === 'muxed' && !i.isSabr);
+    const hasSabrSession = !!(activeProbe.sabr
+        && getCachedSabrSession(msg.tabId, activeProbe.videoId, activeProbe.sabr.serverAbrStreamingUrl, 0));
+    if ((!items.some(i => i.kind === 'muxed')
+        || (!hasDirectMuxed && msg.isCardTarget && !activeProbe.fromActivePlayer && !hasSabrSession))
+        && activeProbe.videoId) {
         const fallback = await fetchInnertubeFallbackStreams(activeProbe);
         if (fallback) {
             activeProbe = fallback.probeData;

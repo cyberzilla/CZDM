@@ -73,10 +73,20 @@
         }));
     }
 
-    const videoId = getVideoId();
+    let overrideVideoId = null;
+    try {
+        if (typeof window.__czdmTargetVideoId === 'string' && /^[a-zA-Z0-9_-]{6,20}$/.test(window.__czdmTargetVideoId)) {
+            overrideVideoId = window.__czdmTargetVideoId;
+        }
+        delete window.__czdmTargetVideoId;
+    } catch (e) {}
+
+    const urlVideoId = getVideoId();
+    const videoId = overrideVideoId || urlVideoId;
     if (!videoId) return { isYouTube: false };
 
     let playerResponse = null;
+    let fromActivePlayer = false;
 
     try {
         const moviePlayer = document.getElementById('movie_player');
@@ -84,6 +94,9 @@
             const resp = moviePlayer.getPlayerResponse();
             if (resp && resp.videoDetails && resp.videoDetails.videoId === videoId) {
                 playerResponse = resp;
+                if (!overrideVideoId || overrideVideoId === urlVideoId) {
+                    fromActivePlayer = true;
+                }
             }
         }
     } catch (e) {}
@@ -220,7 +233,7 @@
     const playerJsUrl = getPlayerJsUrl();
     const webSabrMeta = extractSabrMeta(playerResponse);
 
-    if (!hasUsableAdaptivePair(playerResponse && playerResponse.streamingData) && !webSabrMeta && innertubeApiKey) {
+    if (!hasUsableAdaptivePair(playerResponse && playerResponse.streamingData) && (!webSabrMeta || !fromActivePlayer) && innertubeApiKey) {
         const mobileResp = await fetchMobilePlayerResponse(videoId, innertubeApiKey);
         if (mobileResp) {
             const baseSd = (playerResponse && playerResponse.streamingData) || {};
@@ -253,18 +266,22 @@
 
     if (!playerResponse || !playerResponse.streamingData) {
         if (innertubeApiKey) {
+            const docTitle = (!overrideVideoId || overrideVideoId === urlVideoId) && typeof document !== 'undefined' && document.title
+                ? document.title.replace(/\s*-\s*YouTube$/, '')
+                : '';
             const rawTitle = (playerResponse && playerResponse.videoDetails && playerResponse.videoDetails.title)
-                || (typeof document !== 'undefined' && document.title ? document.title.replace(/\s*-\s*YouTube$/, '') : '')
+                || docTitle
                 || 'YouTube Video';
             return {
-                isYouTube:       true,
+                isYouTube:        true,
                 videoId,
-                title:           rawTitle,
-                durationSeconds: Number(playerResponse && playerResponse.videoDetails && playerResponse.videoDetails.lengthSeconds) || 0,
+                title:            rawTitle,
+                durationSeconds:  Number(playerResponse && playerResponse.videoDetails && playerResponse.videoDetails.lengthSeconds) || 0,
                 playerJsUrl,
                 innertubeApiKey,
-                formats:         [],
-                adaptiveFormats: []
+                fromActivePlayer,
+                formats:          [],
+                adaptiveFormats:  []
             };
         }
         return {
@@ -279,14 +296,15 @@
     const sabrMeta = extractSabrMeta(playerResponse);
 
     return {
-        isYouTube:       true,
+        isYouTube:        true,
         videoId,
-        title:           details.title || 'YouTube Video',
-        durationSeconds: Number(details.lengthSeconds) || 0,
+        title:            details.title || 'YouTube Video',
+        durationSeconds:  Number(details.lengthSeconds) || 0,
         playerJsUrl,
         innertubeApiKey,
-        sabr:            sabrMeta,
-        formats:         sanitizeFormatList(sd.formats),
-        adaptiveFormats: sanitizeFormatList(sd.adaptiveFormats)
+        fromActivePlayer,
+        sabr:             sabrMeta,
+        formats:          sanitizeFormatList(sd.formats),
+        adaptiveFormats:  sanitizeFormatList(sd.adaptiveFormats)
     };
 })();
