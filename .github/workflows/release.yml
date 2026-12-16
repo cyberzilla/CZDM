@@ -1,0 +1,119 @@
+name: Release Extension
+
+on:
+  push:
+    branches:
+      - exp/yt-grabber
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Validate manifest and JavaScript syntax
+        run: |
+          node -e "const fs=require('fs'); const m=JSON.parse(fs.readFileSync('manifest.json','utf8')); if(!m.version||!m.manifest_version) throw new Error('Invalid manifest.json'); console.log('manifest ok:', m.name, m.version);"
+          for f in *.js; do
+            echo "Checking $f"
+            node --check "$f"
+          done
+          node --check vendor/yt-solver-shim.js
+
+      - name: Package MV3 extension ZIP
+        id: pkg
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          VERSION="$(node -p "JSON.parse(require('fs').readFileSync('manifest.json','utf8')).version")"
+          SHORT_SHA="${SHORT_SHA:0:7}"
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+            ZIP_NAME="CzDM-${TAG}.zip"
+            TITLE="CzDM ${TAG}"
+            if [[ "$TAG" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          else
+            SAFE_BRANCH="${REF_NAME//\//-}"
+            TAG="$SAFE_BRANCH"
+            ZIP_NAME="CzDM-v${VERSION}-${SAFE_BRANCH}.zip"
+            TITLE="CzDM v${VERSION} (${REF_NAME})"
+            IS_PRERELEASE="true"
+          fi
+
+          rm -rf dist release
+          mkdir -p dist release
+
+          cp manifest.json *.js *.html *.css LICENSE dist/
+          cp -r img vendor dist/
+
+          test -f dist/manifest.json
+          test -f dist/vendor/ffmpeg-core.wasm
+          test -f dist/vendor/sabr.min.js
+          test -f dist/vendor/yt.solver.core.min.js
+
+          (cd dist && zip -r "../release/${ZIP_NAME}" .)
+          (cd release && sha256sum "${ZIP_NAME}" > SHA256SUMS.txt)
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "zip_path=release/${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          ZIP_PATH: ${{ steps.pkg.outputs.zip_path }}
+          ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
+          TITLE: ${{ steps.pkg.outputs.title }}
+          IS_PRERELEASE: ${{ steps.pkg.outputs.is_prerelease }}
+          SHORT_SHA: ${{ steps.pkg.outputs.short_sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          NOTES="$(printf 'Automated MV3 extension package for `%s` (`%s`).\n\n### Assets\n- `%s`\n- `SHA256SUMS.txt`\n\nExtract the ZIP and load it via `chrome://extensions` -> Developer mode -> Load unpacked.' "$REF_NAME" "$SHORT_SHA" "$ZIP_NAME")"
+
+          PRERELEASE_FLAG=""
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$REF_TYPE" != "tag" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git tag -f "$TAG" "$GITHUB_SHA"
+              git push -f origin "refs/tags/${TAG}"
+            fi
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" $PRERELEASE_FLAG
+            gh release upload "$TAG" "$ZIP_PATH" release/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$ZIP_PATH" release/SHA256SUMS.txt \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --generate-notes \
+              $PRERELEASE_FLAG
+          fi
