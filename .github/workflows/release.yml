@@ -3,6 +3,7 @@ name: Release Extension
 on:
   push:
     branches:
+      - main
       - exp/yt-grabber
     tags:
       - 'v*'
@@ -82,6 +83,7 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
+        if: github.ref_type == 'tag' || github.ref_name == 'exp/yt-grabber' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.pkg.outputs.tag }}
@@ -95,7 +97,7 @@ jobs:
         run: |
           NOTES="$(printf 'Automated MV3 extension package for `%s` (`%s`).\n\n### Assets\n- `%s`\n- `SHA256SUMS.txt`\n\nExtract the ZIP and load it via `chrome://extensions` -> Developer mode -> Load unpacked.' "$REF_NAME" "$SHORT_SHA" "$ZIP_NAME")"
 
-          PRERELEASE_FLAG=""
+          PRERELEASE_FLAG="--prerelease=false"
           if [ "$IS_PRERELEASE" = "true" ]; then
             PRERELEASE_FLAG="--prerelease"
           fi
@@ -107,13 +109,22 @@ jobs:
               git tag -f "$TAG" "$GITHUB_SHA"
               git push -f origin "refs/tags/${TAG}"
             fi
-            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" $PRERELEASE_FLAG
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" "$PRERELEASE_FLAG"
             gh release upload "$TAG" "$ZIP_PATH" release/SHA256SUMS.txt --clobber
           else
-            gh release create "$TAG" "$ZIP_PATH" release/SHA256SUMS.txt \
-              --target "$GITHUB_SHA" \
-              --title "$TITLE" \
-              --notes "$NOTES" \
-              --generate-notes \
-              $PRERELEASE_FLAG
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release create "$TAG" "$ZIP_PATH" release/SHA256SUMS.txt \
+                --target "$GITHUB_SHA" \
+                --title "$TITLE" \
+                --notes "$NOTES" \
+                --generate-notes \
+                --prerelease
+            else
+              gh release create "$TAG" "$ZIP_PATH" release/SHA256SUMS.txt \
+                --target "$GITHUB_SHA" \
+                --title "$TITLE" \
+                --notes "$NOTES" \
+                --generate-notes \
+                --latest
+            fi
           fi
