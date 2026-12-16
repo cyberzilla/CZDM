@@ -1925,6 +1925,9 @@ async function pipeSabrTrackToDB(stream, storageId, streamObj, task, signal) {
             streamObj.total = streamPos;
             streamObj.complete = true;
         }
+    } catch (err) {
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        throw err;
     } finally {
         try {
             const p = reader.cancel();
@@ -1975,6 +1978,7 @@ async function runSabrDownloadTask(task, masterController) {
     masterController.signal.addEventListener('abort', onAbort, { once: true });
 
     sabr.on('streamProtectionStatusUpdate', (sps) => {
+        if (masterController.signal.aborted) return;
         if (sps && sps.status === 3 && !fatalSabrError) {
             fatalSabrError = new Error('YouTube stream protection rejected token — refresh YouTube tab, play briefly, and retry');
             fatalSabrError.fatalNoRetry = true;
@@ -1982,6 +1986,7 @@ async function runSabrDownloadTask(task, masterController) {
         }
     });
     sabr.on('error', (err) => {
+        if (masterController.signal.aborted) return;
         if (!fatalSabrError) {
             fatalSabrError = err instanceof Error ? err : new Error(String(err || 'SABR stream error'));
         }
@@ -2013,6 +2018,7 @@ async function runSabrDownloadTask(task, masterController) {
         }
         if (fatalSabrError) throw fatalSabrError;
     } catch (err) {
+        if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
         if (fatalSabrError) throw fatalSabrError;
         throw err;
     } finally {
@@ -2126,10 +2132,17 @@ async function startDownload(task) {
         if (task.status === 'running') triggerAssembly(task);
 
     } catch (e) {
+        const currentController = activeControllers.get(task.id);
+        if (currentController && currentController !== masterController) {
+            return;
+        }
         task.isConnecting = false;
         task.checkCompletion = null;
         task.handleError = null;
-        const isAbort = e.name === 'AbortError';
+        const isAbort = (e && e.name === 'AbortError')
+            || masterController.signal.aborted
+            || task.status === 'paused'
+            || !tasks.has(task.id);
         if (!isAbort) {
             masterController.abort();
             const maxRetries = e.fatalNoRetry ? 0 : (appSettings.maxRetries ?? 3);
@@ -2142,7 +2155,7 @@ async function startDownload(task) {
                 // broadcastLoop (1s) and keepalive alarm (30s) will trigger processQueue()
                 // which checks retryAfter before starting the task.
                 task.retryAfter = Date.now() + delay;
-                activeControllers.delete(task.id);
+                if (activeControllers.get(task.id) === masterController) activeControllers.delete(task.id);
                 saveState(true);
                 broadcast();
                 // FIX(BUG-05): Correct retry numbering
@@ -2158,7 +2171,7 @@ async function startDownload(task) {
             }
             addToHistory(task);
         }
-        activeControllers.delete(task.id);
+        if (activeControllers.get(task.id) === masterController) activeControllers.delete(task.id);
         saveState(true);
         broadcast();
         processQueue();
