@@ -1,6 +1,6 @@
 # CzDM — Cyberzilla Download Manager
 
-![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)
+![Version](https://img.shields.io/badge/version-1.3.1-blue.svg)
 ![Manifest](https://img.shields.io/badge/Manifest-V3-informational.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![Platform](https://img.shields.io/badge/platform-Chromium-orange.svg)
@@ -37,8 +37,8 @@ Compatible with Google Chrome, Microsoft Edge, Brave, and Opera.
 
 ## Installation
 
-### GitHub Releases (Recommended for v1.3.0)
-1. Download `CzDM-v1.3.0.zip` and `SHA256SUMS.txt` from the [Latest Release](https://github.com/cyberzilla/CZDM/releases/latest).
+### GitHub Releases (Recommended for v1.3.1)
+1. Download `CzDM-v1.3.1.zip` and `SHA256SUMS.txt` from the [Latest Release](https://github.com/cyberzilla/CZDM/releases/latest).
 2. Extract the archive to a permanent folder (the folder must contain `manifest.json` directly at its root).
 3. Open `chrome://extensions` (or `edge://extensions`).
 4. Enable **Developer mode**.

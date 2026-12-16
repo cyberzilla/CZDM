@@ -237,7 +237,8 @@ main { flex: 1; display: flex; flex-direction: column; overflow: hidden; positio
 .th-bit-fill { height: 100%; width: 0%; background: #3b82f6; transition: width 0.2s; }
 
 .file-meta { font-size: 11px; color: var(--text-muted); display: flex; justify-content: space-between; align-items: center; }
-.meta-right { font-weight: 700; font-size: 10px; text-transform: uppercase; }
+.meta-left { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: 8px; }
+.meta-right { font-weight: 700; font-size: 10px; text-transform: uppercase; flex-shrink: 0; }
 .status-text.running   { color: var(--primary); }
 .status-text.completed { color: var(--success); }
 .status-text.error     { color: var(--danger); }

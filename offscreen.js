@@ -181,21 +181,57 @@ function runFFmpegMux(payload) {
         const id = crypto.randomUUID();
         const worker = getFFmpegWorker();
         pendingWorkerJobs.set(id, { resolve, reject });
-        const vBuf = payload.videoData.buffer;
-        const aBuf = payload.audioData.buffer;
-        worker.postMessage(
-            {
+        const useBlobs = !!(payload.videoBlob && payload.audioBlob);
+        if (useBlobs) {
+            worker.postMessage({
                 id,
                 action:    'mux',
-                videoData: payload.videoData,
-                audioData: payload.audioData,
+                videoBlob: payload.videoBlob,
+                audioBlob: payload.audioBlob,
                 videoExt:  payload.videoExt,
                 audioExt:  payload.audioExt,
                 outputExt: payload.outputExt
-            },
-            [vBuf, aBuf]
-        );
+            });
+        } else {
+            const vBuf = payload.videoData.buffer;
+            const aBuf = payload.audioData.buffer;
+            worker.postMessage(
+                {
+                    id,
+                    action:    'mux',
+                    videoData: payload.videoData,
+                    audioData: payload.audioData,
+                    videoExt:  payload.videoExt,
+                    audioExt:  payload.audioExt,
+                    outputExt: payload.outputExt
+                },
+                [vBuf, aBuf]
+            );
+        }
     });
+}
+
+async function safeRemoveOpfsEntry(opfsRoot, name) {
+    if (!opfsRoot || typeof opfsRoot.removeEntry !== 'function' || !name) return;
+    try { await opfsRoot.removeEntry(name); } catch (e) {}
+}
+
+async function writeIDBStreamToOpfsTemp(opfsRoot, tempName, storageId) {
+    const tempHandle = await opfsRoot.getFileHandle(tempName, { create: true });
+    let tempWritable = await tempHandle.createWritable();
+    try {
+        await iterateValidatedChunks(storageId, async (chunkData) => {
+            await tempWritable.write(chunkData);
+        });
+        await tempWritable.close();
+        tempWritable = null;
+    } catch (err) {
+        if (tempWritable) {
+            try { await tempWritable.close(); } catch (e) {}
+        }
+        throw err;
+    }
+    return tempHandle.getFile();
 }
 
 async function processYouTubeMux(msg) {
@@ -204,20 +240,31 @@ async function processYouTubeMux(msg) {
 
     let createdBlobUrl = null;
     let writable = null;
+    let opfsRoot = null;
+    const vTempName = `czdm_${taskId}.v.tmp`;
+    const aTempName = `czdm_${taskId}.a.tmp`;
 
     try {
-        const videoData = await readIDBStreamBuffer(`${taskId}:v`);
-        const audioData = await readIDBStreamBuffer(`${taskId}:a`);
+        opfsRoot = await navigator.storage.getDirectory();
+        const vFile = await writeIDBStreamToOpfsTemp(opfsRoot, vTempName, `${taskId}:v`);
+        const aFile = await writeIDBStreamToOpfsTemp(opfsRoot, aTempName, `${taskId}:a`);
 
-        const muxedBytes = await runFFmpegMux({
-            videoData,
-            audioData,
-            videoExt,
-            audioExt,
-            outputExt
-        });
+        const canStreamBlobs = (typeof Blob !== 'undefined')
+            && (vFile instanceof Blob)
+            && (aFile instanceof Blob);
 
-        const opfsRoot   = await navigator.storage.getDirectory();
+        const muxPayload = canStreamBlobs
+            ? { videoBlob: vFile, audioBlob: aFile, videoExt, audioExt, outputExt }
+            : {
+                videoData: await readIDBStreamBuffer(`${taskId}:v`),
+                audioData: await readIDBStreamBuffer(`${taskId}:a`),
+                videoExt,
+                audioExt,
+                outputExt
+            };
+
+        const muxedBytes = await runFFmpegMux(muxPayload);
+
         const fileHandle = await opfsRoot.getFileHandle(`czdm_${taskId}.bin`, { create: true });
         writable         = await fileHandle.createWritable();
 
@@ -251,6 +298,9 @@ async function processYouTubeMux(msg) {
             success: false,
             error:   err && err.message ? err.message : String(err)
         }).catch(() => {});
+    } finally {
+        await safeRemoveOpfsEntry(opfsRoot, vTempName);
+        await safeRemoveOpfsEntry(opfsRoot, aTempName);
     }
 }
 
@@ -341,7 +391,9 @@ initSandboxBridge();
 async function cleanupOPFSFile(taskId) {
     try {
         const opfsRoot = await navigator.storage.getDirectory();
-        await opfsRoot.removeEntry(`czdm_${taskId}.bin`);
+        await safeRemoveOpfsEntry(opfsRoot, `czdm_${taskId}.bin`);
+        await safeRemoveOpfsEntry(opfsRoot, `czdm_${taskId}.v.tmp`);
+        await safeRemoveOpfsEntry(opfsRoot, `czdm_${taskId}.a.tmp`);
     } catch (e) {}
 }
 
@@ -349,8 +401,8 @@ async function cleanupOrphanedOPFS(activeIds) {
     try {
         const opfsRoot = await navigator.storage.getDirectory();
         for await (const [name] of opfsRoot.entries()) {
-            if (name.startsWith('czdm_') && name.endsWith('.bin')) {
-                const taskId = name.replace('czdm_', '').replace('.bin', '');
+            if (name.startsWith('czdm_') && (name.endsWith('.bin') || name.endsWith('.v.tmp') || name.endsWith('.a.tmp'))) {
+                const taskId = name.replace(/^czdm_/, '').replace(/\.(bin|v\.tmp|a\.tmp)$/, '');
                 if (!activeIds.includes(taskId)) {
                     await opfsRoot.removeEntry(name);
                 }

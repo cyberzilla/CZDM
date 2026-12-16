@@ -2472,14 +2472,18 @@ function getOrderedCompleteShards(trackState, endSegNum) {
     return ordered;
 }
 
-async function mergeShardsIntoFinal(finalStorageId, orderedShards) {
+async function mergeShardsIntoFinal(finalStorageId, orderedShards, signal = null) {
     await cleanupDB(finalStorageId);
     let outPos = 0;
+    const BATCH_CHUNKS = 8;
     for (const shard of orderedShards) {
+        if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
         const offsets = await listChunkOffsetsFromDB(shard.storageId);
         offsets.sort((a, b) => a - b);
         let expectedShardOff = 0;
+        let pendingWrites = [];
         for (const off of offsets) {
+            if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
             if (off !== expectedShardOff) {
                 throw new Error(`Shard integrity mismatch on ${shard.storageId}: expected ${expectedShardOff}, got ${off}`);
             }
@@ -2488,9 +2492,16 @@ async function mergeShardsIntoFinal(finalStorageId, orderedShards) {
                 throw new Error(`Missing shard chunk ${shard.storageId}@${off}`);
             }
             const len = rec.data.byteLength;
-            await saveChunk(finalStorageId, outPos, rec.data);
+            pendingWrites.push({ taskId: finalStorageId, offset: outPos, data: rec.data });
             outPos += len;
             expectedShardOff += len;
+            if (pendingWrites.length >= BATCH_CHUNKS) {
+                await saveChunksBatch(pendingWrites);
+                pendingWrites = [];
+            }
+        }
+        if (pendingWrites.length > 0) {
+            await saveChunksBatch(pendingWrites);
         }
         await cleanupDB(shard.storageId);
     }
@@ -2581,24 +2592,42 @@ function updateSabrMtProgressUI(task, mtState, isMux, workerCount, workerProgres
     const totalEst = Math.max(task.total || 0, task.loaded || 0, 1);
     const slotCount = Math.max(1, workerCount);
     const slotSize = Math.floor(totalEst / slotCount);
+    const prevThreads = (Array.isArray(task.threads) && task.threads.length === slotCount) ? task.threads : null;
     const threads = [];
     for (let i = 0; i < slotCount; i++) {
         const start = i * slotSize;
         const end = (i === slotCount - 1) ? totalEst - 1 : ((i + 1) * slotSize - 1);
         const span = Math.max(1, end - start + 1);
-        const wp = workerProgress[i];
+        const wp = workerProgress ? workerProgress[i] : null;
         let frac = 0;
-        if (wp) {
+        let isDone = false;
+        if (endSeg > 0) {
+            const segStart = Math.floor((i * endSeg) / slotCount) + 1;
+            const segEnd = (i === slotCount - 1) ? endSeg : Math.floor(((i + 1) * endSeg) / slotCount);
+            const expectedSegs = Math.max(1, segEnd - segStart + 1);
+            let owned = 0;
+            for (let s = segStart; s <= segEnd; s++) {
+                if (primary.segOwner.has(s)) owned++;
+            }
+            isDone = owned >= expectedSegs;
+            frac = isDone ? 1 : Math.min(0.99, owned / expectedSegs);
+        } else if (wp) {
             if (wp.done) {
                 frac = 1;
-            } else if (endSeg > 0 && wp.expectedSegs > 0) {
-                frac = Math.min(0.99, wp.writtenSegs / wp.expectedSegs);
+                isDone = true;
             } else if (wp.writtenBytes > 0) {
                 frac = Math.min(0.95, wp.writtenBytes / span);
             }
         }
+        if (!isDone && prevThreads && prevThreads[i]) {
+            const prevSpan = Math.max(1, (prevThreads[i].end - prevThreads[i].start) + 1);
+            const prevFrac = prevThreads[i].complete
+                ? 1
+                : Math.max(0, (prevThreads[i].current - prevThreads[i].start) / prevSpan);
+            if (prevFrac > frac) frac = Math.min(0.99, prevFrac);
+        }
         const cur = start + Math.floor(span * frac);
-        threads.push({ index: i, start, end, current: cur, flushed: cur, complete: !!(wp && wp.done) });
+        threads.push({ index: i, start, end, current: cur, flushed: cur, complete: isDone });
     }
     task.threads = threads;
 }
@@ -2783,10 +2812,35 @@ async function runSabrMultiThreadTask(task, masterController, targetWorkers, app
                     let segNum = -1;
                     let finishedTrackNow = false;
                     if (isInitSegmentBytes(chunk)) {
-                        if (allowInit && !trackState.hasInitWritten && !pendingHasInit) {
+                        if (allowInit && !trackState.hasInitWritten) {
                             trackState.hasInitWritten = true;
-                            pendingHasInit = true;
-                            accept = true;
+                            // Write init segment to its own shard so gap-filled media shards never precede segment 1.
+                            try {
+                                const initId = mtState.nextShardId++;
+                                const initShard = {
+                                    id: initId,
+                                    storageId: `${trackState.tag}:s${initId}`,
+                                    hasInit: true,
+                                    firstSeg: null,
+                                    lastSeg: null,
+                                    lastEndMs: 0,
+                                    bytes: chunk.byteLength
+                                };
+                                await flushBufferToDB(initShard.storageId, [chunk], chunk.byteLength, 0);
+                                trackState.shards.push(initShard);
+                            } catch (initErr) {
+                                trackState.hasInitWritten = false;
+                                throw initErr;
+                            }
+                            const len = chunk.byteLength;
+                            wroteCount++;
+                            task.loaded += len;
+                            if (streamObj) streamObj.loaded += len;
+                            if (task.total > 0 && task.loaded > task.total) task.total = task.loaded;
+                            if (workerProgressSlot && ((isMux && type === 'video') || (!isMux && type === 'audio'))) {
+                                workerProgressSlot.writtenBytes += len;
+                            }
+                            throttledSave();
                         }
                     } else {
                         const segInfo = segQueues[type].shift();
@@ -2853,7 +2907,7 @@ async function runSabrMultiThreadTask(task, masterController, targetWorkers, app
                         }
 
                         if (Date.now() - lastBroadcastTime > 400) {
-                            updateSabrMtProgressUI(task, mtState, isMux, workerProgressSlot ? workerProgressSlot.totalWorkers : 1, workerProgressSlot ? workerProgressSlot.allSlots : []);
+                            updateSabrMtProgressUI(task, mtState, isMux, targetWorkers, workerProgressSlot ? workerProgressSlot.allSlots : []);
                             broadcast();
                             lastBroadcastTime = Date.now();
                         }
@@ -2918,7 +2972,11 @@ async function runSabrMultiThreadTask(task, masterController, targetWorkers, app
                 );
             }
             const counts = await Promise.all(tasksArr);
-            if (workerProgressSlot) workerProgressSlot.done = true;
+            if (workerProgressSlot) {
+                workerProgressSlot.done = true;
+                updateSabrMtProgressUI(task, mtState, isMux, targetWorkers, workerProgressSlot.allSlots);
+                broadcast();
+            }
             if (workerErr && !workerStoppedSelf && !masterController.signal.aborted && !hardAborted) {
                 throw workerErr;
             }
@@ -2994,7 +3052,7 @@ async function runSabrMultiThreadTask(task, masterController, targetWorkers, app
 
         if (plans.length > 0) {
             const slots = makeProgressSlots(plans.length);
-            updateSabrMtProgressUI(task, mtState, isMux, plans.length, slots);
+            updateSabrMtProgressUI(task, mtState, isMux, targetWorkers, slots);
             saveState(true);
             broadcast();
             await Promise.all(plans.map((p, i) => runOneWorker(p, slots[i])));
@@ -3025,6 +3083,8 @@ async function runSabrMultiThreadTask(task, masterController, targetWorkers, app
             }
             const catchSlots = makeProgressSlots(catchPlans.length);
             const wrote = (await Promise.all(catchPlans.map((p, i) => runOneWorker(p, catchSlots[i])))).reduce((a, b) => a + b, 0);
+            updateSabrMtProgressUI(task, mtState, isMux, targetWorkers, catchSlots);
+            broadcast();
             if (wrote === 0) {
                 throw new Error('SABR multithread gap fill made no progress');
             }
@@ -3039,6 +3099,7 @@ async function runSabrMultiThreadTask(task, masterController, targetWorkers, app
                 task.prevLoaded = flushedLoaded;
                 if (task.videoStream) task.videoStream.loaded = mtState.video.shards.reduce((a, s) => a + s.bytes, 0);
                 if (task.audioStream) task.audioStream.loaded = mtState.audio.shards.reduce((a, s) => a + s.bytes, 0);
+                updateSabrMtProgressUI(task, mtState, isMux, targetWorkers, []);
                 saveState(true);
                 broadcast();
             }
@@ -3046,18 +3107,24 @@ async function runSabrMultiThreadTask(task, masterController, targetWorkers, app
             throw new DOMException('Aborted', 'AbortError');
         }
 
+        // Transition UI out of 4-thread running view before merging shards in IndexedDB.
+        updateSabrMtProgressUI(task, mtState, isMux, targetWorkers, []);
+        task.threads = [];
+        task.status = 'assembling';
+        saveState(true);
+        broadcast();
+
         // Verify contiguous coverage and stream-merge shards into final IndexedDB keys.
         const aOrdered = getOrderedCompleteShards(mtState.audio, mtState.audio.endSegNum);
-        const aFinal = await mergeShardsIntoFinal(isMux ? `${task.id}:a` : task.id, aOrdered);
+        const aFinal = await mergeShardsIntoFinal(isMux ? `${task.id}:a` : task.id, aOrdered, masterController.signal);
         let vFinal = 0;
         if (isMux) {
             const vOrdered = getOrderedCompleteShards(mtState.video, mtState.video.endSegNum);
-            vFinal = await mergeShardsIntoFinal(`${task.id}:v`, vOrdered);
+            vFinal = await mergeShardsIntoFinal(`${task.id}:v`, vOrdered, masterController.signal);
             if (task.videoStream) { task.videoStream.total = vFinal; task.videoStream.loaded = vFinal; task.videoStream.complete = true; }
             if (task.audioStream) { task.audioStream.total = aFinal; task.audioStream.loaded = aFinal; task.audioStream.complete = true; }
         }
         task.sabrMtResume = null;
-        task.threads = [];
         task.total = isMux ? (vFinal + aFinal) : aFinal;
         task.loaded = task.total;
     } catch (err) {
@@ -3124,7 +3191,7 @@ async function startDownload(task) {
         if (task.sabrConfig) {
             await runSabrDownloadTask(task, masterController);
             if (masterController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-            if (task.status === 'running') triggerAssembly(task);
+            if (task.status === 'running' || task.status === 'assembling') triggerAssembly(task);
             return;
         }
 
@@ -3458,6 +3525,29 @@ function saveChunk(taskId, offset, data) {
             tx.oncomplete = () => resolve();
             tx.onerror    = (e) => reject(tx.error || e);
             tx.onabort    = (e) => reject(tx.error || e || new Error('Transaction aborted'));
+        } catch (e) {
+            reject(e);
+        }
+    });
+}
+
+function saveChunksBatch(entries) {
+    if (!entries || entries.length === 0) return Promise.resolve();
+    if (entries.length === 1) return saveChunk(entries[0].taskId, entries[0].offset, entries[0].data);
+    return new Promise((resolve, reject) => {
+        if (!db) return reject(new Error('Database not initialized'));
+        try {
+            const tx = db.transaction(['chunks'], 'readwrite');
+            const store = tx.objectStore('chunks');
+            let settled = false;
+            const done = () => { if (!settled) { settled = true; resolve(); } };
+            const fail = (err) => { if (!settled) { settled = true; reject(err); } };
+            tx.oncomplete = done;
+            tx.onerror    = (e) => fail(tx.error || e);
+            tx.onabort    = (e) => fail(tx.error || e || new Error('Transaction aborted'));
+            for (const entry of entries) {
+                store.put({ taskId: entry.taskId, offset: entry.offset, data: entry.data });
+            }
         } catch (e) {
             reject(e);
         }

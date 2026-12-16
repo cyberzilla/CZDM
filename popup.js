@@ -491,9 +491,10 @@ function updateTaskRow(row, task, avgSpeed, queuedSorted, queuePositionMap) {
     let percent = task.total > 0 ? Math.min(100, Math.round((task.loaded / task.total) * 100)) : 0;
     if (isComplete || isAssembling) percent = 100;
 
-    const showThreads = task.threads && task.threads.length > 1 && !isComplete && !isAssembling;
+    const hasSavedMtBars = !!(task.loaded > 0 && task.threads && task.threads.length > 1);
+    const showThreads = task.threads && task.threads.length > 1 && !isComplete && !isAssembling && (!isConnecting || hasSavedMtBars);
 
-    if (isConnecting) {
+    if (isConnecting && !showThreads) {
         threadsDiv.style.display = 'none';
         fill.style.display       = 'block';
         fill.style.width         = '100%';
@@ -558,11 +559,15 @@ function updateTaskRow(row, task, avgSpeed, queuedSorted, queuePositionMap) {
     }
 
     const retryStr = (task.retryCount && task.retryCount > 0) ? ` • Retry ${task.retryCount}` : '';
+    const errSnippet = (isError && task.errorMessage)
+        ? ` • ${task.errorMessage.length > 52 ? task.errorMessage.slice(0, 49) + '…' : task.errorMessage}`
+        : '';
     const sizeStr  = (task.total === 0 && !isComplete && !isAssembling)
         ? `${formatBytes(task.loaded)} / Unknown`
         : `${formatBytes(task.loaded)} / ${formatBytes(task.total)} • ${percent}%`;
-    const newMetaLeft = `${sizeStr}${etaStr}${retryStr}`;
+    const newMetaLeft = `${sizeStr}${etaStr}${retryStr}${errSnippet}`;
     if (metaLeft.textContent !== newMetaLeft) metaLeft.textContent = newMetaLeft;
+    metaLeft.title = (isError && task.errorMessage) ? task.errorMessage : '';
 
     let statusText;
     if (isConnecting) {
@@ -637,6 +642,12 @@ toolInfo.onclick = () => {
     infMime.textContent        = task.mime || '-';
     infSize.textContent        = formatBytes(task.total);
     infRetry.textContent       = task.retryCount ? `${task.retryCount} attempt(s)` : 'None';
+    const infStatusEl = document.getElementById('infStatus');
+    if (infStatusEl) {
+        infStatusEl.textContent = (task.status === 'error' && task.errorMessage)
+            ? `Error: ${task.errorMessage}`
+            : String(task.status || '-').toUpperCase();
+    }
     infHashServer.textContent  = task.serverHash || '-';
     infHashSha256.textContent  = task.sha256 || '-';
     infHashLocal.textContent   = task.localCrc32 || '-';
