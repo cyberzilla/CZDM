@@ -1,6 +1,6 @@
 # CzDM — Cyberzilla Download Manager
 
-![Version](https://img.shields.io/badge/version-1.2.1-blue.svg)
+![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)
 ![Manifest](https://img.shields.io/badge/Manifest-V3-informational.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![Platform](https://img.shields.io/badge/platform-Chromium-orange.svg)
@@ -26,7 +26,7 @@ Compatible with Google Chrome, Microsoft Edge, Brave, and Opera.
 
 ### Media Grabber and YouTube SABR Downloader
 - **Page media scanning:** Scans the active tab for video, audio, image, and archive URLs with extension filtering and bulk selection.
-- **YouTube resolution picker:** Probes `ytInitialPlayerResponse` in the page's `MAIN` world, resolves cipher/throttling challenges (`n` / `s`) via `yt.solver` inside a sandboxed iframe (`yt_sandbox.html`), and lists paired video+audio formats alongside audio-only options.
+- **YouTube resolution picker and inline page button:** Probes `ytInitialPlayerResponse` in the page's `MAIN` world, injects a native-styled **CzDM** dropdown button directly into YouTube Watch/Shorts/Music action bars (`yt_button.js`), resolves cipher/throttling challenges (`n` / `s`) via `yt.solver` inside a sandboxed iframe (`yt_sandbox.html`), and queues any video or audio format straight to CzDM.
 - **Multi-threaded `WEB` SABR streaming:** Splits YouTube videos 40 seconds or longer across up to 4 concurrent `SabrStream` sessions (`startTimeMs` sharding), tracks `segmentNum` ownership to prevent gaps and duplicates, keeps only one initialization segment (`ftyp` / EBML), runs catch-up passes for boundary gaps, and stream-merges immutable shards in IndexedDB before muxing.
 - **True pause and resume on SABR:** Persists completed shards (`sabrMtResume` for multi-thread, `SabrStream` snapshots for single-thread) so paused downloads resume from saved progress rather than restarting from `0 B`.
 - **Local `ffmpeg.wasm` muxing:** Remuxes separate video and audio streams (`-c copy -movflags +faststart`) inside a dedicated Web Worker (`ffmpeg_worker.js`) using vendored `ffmpeg-core.wasm` — no external server or native companion binary required.
@@ -37,8 +37,8 @@ Compatible with Google Chrome, Microsoft Edge, Brave, and Opera.
 
 ## Installation
 
-### GitHub Releases (Recommended for v1.2.1)
-1. Download `CzDM-v1.2.1.zip` and `SHA256SUMS.txt` from the [Latest Release](https://github.com/cyberzilla/CZDM/releases/latest).
+### GitHub Releases (Recommended for v1.3.0)
+1. Download `CzDM-v1.3.0.zip` and `SHA256SUMS.txt` from the [Latest Release](https://github.com/cyberzilla/CZDM/releases/latest).
 2. Extract the archive to a permanent folder (the folder must contain `manifest.json` directly at its root).
 3. Open `chrome://extensions` (or `edge://extensions`).
 4. Enable **Developer mode**.
@@ -62,8 +62,7 @@ Load the cloned directory as an unpacked extension using the steps above.
    - Use toolbar actions to **Start** (start/resume), **Pause**, **Delete**, reorder priority (**Move Up** / **Move Down**), or **Clear All** finished and errored items.
 2. **Grabber**
    - Open a page containing media and switch to the **Grabber** tab.
-   - Click **Rescan** to detect streams or page media, filter by extension or quality, select items, and click **Download**.
-   - For YouTube videos, ensure the main video has played for 1–2 seconds first so `chrome.webRequest` can capture the session's `poToken` bound to that stream ID.
+   - You can also click the **CzDM** button directly below YouTube videos (or on Shorts / YouTube Music) to choose a resolution/audio format without opening the extension popup.
 3. **History and Settings**
    - Inspect completed/failed entries, copy source URLs, or clear history from **History**.
    - Adjust theme, intercept extensions, minimum size, `maxConcurrent`, `maxThreads`, `bandwidthLimit`, `maxRetries`, and notifications under the gear icon.
@@ -98,6 +97,7 @@ CZDM/
 ├── popup.html               # Extension popup markup (Dashboard, Grabber, History, About, Settings)
 ├── popup.js                 # Popup UI state, settings persistence, YouTube scan trigger
 ├── style.css                # Layout and Light/Dark/Glass themes
+├── yt_button.js             # Injected YouTube Watch/Shorts/Music download button & quality picker menu
 ├── yt_cipher.js             # YouTube format parsing, stream pairing, URL expiry checks
 ├── yt_page_probe.js         # MAIN-world YouTube player metadata probe
 ├── yt_sandbox.html          # MV3 sandboxed page permitted to evaluate challenge solver code

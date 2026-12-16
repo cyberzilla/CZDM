@@ -49,6 +49,7 @@ const potCache               = new Map();
 const sabrSessionCache       = new Map();
 const tabActiveVideo         = new Map();
 const playerJsCache          = new Map();
+const ytResolvedCache        = new Map();
 const sabrDrainPromises      = new Map();
 const sabrHardAborters       = new Map();
 
@@ -895,9 +896,147 @@ function getCachedPot(tabId, videoId) {
     return null;
 }
 
+const YT_INLINE_CACHE_TTL_MS = 30 * 60 * 1000;
+
+function isAllowedYouTubePageUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    try {
+        const u = new URL(rawUrl);
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+        const host = u.hostname.toLowerCase();
+        return host === 'youtube.com'
+            || host === 'www.youtube.com'
+            || host === 'm.youtube.com'
+            || host === 'music.youtube.com'
+            || host === 'youtu.be';
+    } catch (e) {
+        return false;
+    }
+}
+
+async function handleYtInlineProbe(msg, sender, sendResponse) {
+    const tabId = sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : -1;
+    const pageUrl = sender.url || sender.tab?.url || '';
+    if (tabId < 0 || !isAllowedYouTubePageUrl(pageUrl)) {
+        sendResponse({ ok: false, error: 'Unsupported tab context' });
+        return;
+    }
+    if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') {
+        sendResponse({ ok: false, error: 'Scripting API unavailable' });
+        return;
+    }
+
+    const results = await chrome.scripting.executeScript({
+        target: { tabId },
+        world:  'MAIN',
+        files:  ['yt_page_probe.js']
+    });
+    const probeData = results && results[0] ? results[0].result : null;
+    if (!probeData || !probeData.isYouTube) {
+        sendResponse({ ok: false, error: 'No YouTube video detected on this page' });
+        return;
+    }
+
+    const res = await new Promise((resolve) => {
+        handleResolveYtStreams({ tabId, probeData }, resolve);
+    });
+    if (!res || !res.ok) {
+        sendResponse({ ok: false, error: (res && res.error) ? res.error : 'Could not resolve streams' });
+        return;
+    }
+
+    const cacheKey = `${tabId}:${res.videoId}`;
+    setLruCacheEntry(ytResolvedCache, cacheKey, {
+        tabId,
+        videoId:   res.videoId,
+        title:     res.title || 'YouTube Video',
+        sabr:      res.sabr || null,
+        itemsById: new Map((res.items || []).map(it => [it.id, it])),
+        updatedAt: Date.now()
+    }, 30);
+
+    sendResponse({
+        ok:              true,
+        videoId:         res.videoId,
+        title:           res.title,
+        durationSeconds: res.durationSeconds || 0,
+        warning:         res.warning || null,
+        items:           (res.items || []).map(it => ({
+            id:           it.id,
+            kind:         it.kind,
+            qualityLabel: it.qualityLabel,
+            codecLabel:   it.codecLabel,
+            outputExt:    it.outputExt,
+            size:         it.size || 0,
+            requiresMux:  !!it.requiresMux,
+            isSabr:       !!it.isSabr,
+            height:       it.height || 0,
+            fps:          it.fps || 0
+        }))
+    });
+}
+
+async function handleYtInlineDownload(msg, sender, sendResponse) {
+    const tabId = sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : -1;
+    const pageUrl = sender.url || sender.tab?.url || '';
+    if (tabId < 0 || !isAllowedYouTubePageUrl(pageUrl)) {
+        sendResponse({ ok: false, error: 'Unsupported tab context' });
+        return;
+    }
+    const videoId = typeof msg.videoId === 'string' ? msg.videoId : '';
+    const itemId  = typeof msg.itemId === 'string' ? msg.itemId : '';
+    if (!videoId || !itemId) {
+        sendResponse({ ok: false, error: 'Invalid selection' });
+        return;
+    }
+
+    const cacheKey = `${tabId}:${videoId}`;
+    const cached = ytResolvedCache.get(cacheKey);
+    if (!cached || (Date.now() - cached.updatedAt > YT_INLINE_CACHE_TTL_MS)) {
+        if (cached) ytResolvedCache.delete(cacheKey);
+        sendResponse({ ok: false, expired: true, error: 'Stream list expired — refreshing' });
+        return;
+    }
+    const item = cached.itemsById.get(itemId);
+    if (!item) {
+        sendResponse({ ok: false, error: 'Format no longer available' });
+        return;
+    }
+
+    const q = await queueYouTubeTask({
+        tabId,
+        notifyTabId: tabId,
+        sabr:        cached.sabr,
+        item,
+        title:       cached.title,
+        videoId:     cached.videoId
+    });
+    if (!q || !q.ok) {
+        sendResponse({ ok: false, error: (q && q.error) ? q.error : 'Could not queue download' });
+        return;
+    }
+    sendResponse({ ok: true, duplicate: !!q.duplicate, filename: q.filename || '' });
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (sender.id !== chrome.runtime.id || sender.tab) return false;
+    if (sender.id !== chrome.runtime.id) return false;
     if (!msg || typeof msg.action !== 'string') return false;
+
+    if (sender.tab) {
+        if (msg.action === 'yt_inline_probe') {
+            initPromise
+                .then(() => handleYtInlineProbe(msg, sender, sendResponse))
+                .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : 'Probe failed' }));
+            return true;
+        }
+        if (msg.action === 'yt_inline_download') {
+            initPromise
+                .then(() => handleYtInlineDownload(msg, sender, sendResponse))
+                .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : 'Download failed' }));
+            return true;
+        }
+        return false;
+    }
 
     switch (msg.action) {
 
@@ -1541,12 +1680,24 @@ async function handleResolveYtStreams(msg, sendResponse) {
 }
 
 async function queueYouTubeTask(msg) {
-    if (!msg || !msg.item || typeof CzdmYtCipher === 'undefined') return;
+    if (!msg || !msg.item || typeof CzdmYtCipher === 'undefined') {
+        return { ok: false, error: 'Invalid YouTube task payload' };
+    }
     const item = msg.item;
     const title = msg.title || 'YouTube Video';
     const filename = sanitizeFilename(
         CzdmYtCipher.buildYouTubeFilename(title, item.qualityLabel, item.outputExt)
     );
+
+    const notifyTabIfNeeded = (refUrl) => {
+        if (typeof msg.notifyTabId === 'number' && msg.notifyTabId >= 0 && appSettings.showPageNotification) {
+            chrome.tabs.sendMessage(msg.notifyTabId, {
+                action:   'show_page_notification',
+                url:      refUrl,
+                filename
+            }).catch(() => {});
+        }
+    };
 
     if (item.isSabr && msg.sabr && isValidHttpUrl(msg.sabr.serverAbrStreamingUrl) && msg.sabr.ustreamerConfig) {
         for (const t of tasks.values()) {
@@ -1554,7 +1705,7 @@ async function queueYouTubeTask(msg) {
                 && t.sabrConfig.videoId === msg.videoId
                 && t.muxMeta?.itemId === item.id
                 && ['queued', 'running', 'assembling', 'paused'].includes(t.status)) {
-                return;
+                return { ok: true, duplicate: true, filename };
             }
         }
         const isMux = !!item.requiresMux;
@@ -1562,7 +1713,7 @@ async function queueYouTubeTask(msg) {
         const formats = isMux
             ? [item.videoStream?.formatMeta, item.audioStream?.formatMeta].filter(Boolean)
             : [item.stream?.formatMeta].filter(Boolean);
-        if (formats.length === 0) return;
+        if (formats.length === 0) return { ok: false, error: 'Missing SABR format metadata' };
 
         const mime = item.outputExt === 'webm'
             ? (isMux ? 'video/webm' : 'audio/webm')
@@ -1624,26 +1775,28 @@ async function queueYouTubeTask(msg) {
         saveState(true);
         broadcast();
         processQueue();
-        return;
+        notifyTabIfNeeded(msg.sabr.serverAbrStreamingUrl);
+        return { ok: true, duplicate: false, filename };
     }
 
     if (!item.requiresMux) {
         if (item.stream && isValidHttpUrl(item.stream.url)) {
             await queueDownload(item.stream.url, filename);
+            return { ok: true, duplicate: false, filename };
         }
-        return;
+        return { ok: false, error: 'Invalid stream URL' };
     }
 
     const vUrl = item.videoStream?.url;
     const aUrl = item.audioStream?.url;
-    if (!isValidHttpUrl(vUrl) || !isValidHttpUrl(aUrl)) return;
+    if (!isValidHttpUrl(vUrl) || !isValidHttpUrl(aUrl)) return { ok: false, error: 'Invalid mux stream URL' };
 
     for (const t of tasks.values()) {
         if (t.type === 'yt_muxed'
             && t.muxMeta?.videoId === msg.videoId
             && t.muxMeta?.itemId === item.id
             && ['queued', 'running', 'assembling', 'paused'].includes(t.status)) {
-            return;
+            return { ok: true, duplicate: true, filename };
         }
     }
 
@@ -1708,6 +1861,8 @@ async function queueYouTubeTask(msg) {
     saveState(true);
     broadcast();
     processQueue();
+    notifyTabIfNeeded(vUrl);
+    return { ok: true, duplicate: false, filename };
 }
 
 async function probeAndInitStream(task, streamObj, signal, maxThreadsAllowed) {
